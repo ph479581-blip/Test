@@ -1118,7 +1118,7 @@ class H3Engine:
             else:
                 fallback.append("audio_vae")
         if fallback:
-            pipe.load_components(names=fallback, workflow=workflow, dtype={"vae": dtype, "audio_vae": torch.float32})
+            pipe.load_components(names=fallback, dtype={"vae": dtype, "audio_vae": torch.float32})
 
     def _populate_state(self, pipe, kwargs):
         from diffusers.modular_pipelines import PipelineState
@@ -1150,7 +1150,7 @@ class H3Engine:
         pipe = ModularPipeline.from_pretrained(self.base_repo, workflow=workflow)
         light_names = [n for n in ("tokenizer", "processor", "scheduler", "audio_scheduler", "image_processor", "video_processor") if n in getattr(pipe, "component_names", [])]
         if light_names:
-            pipe.load_components(names=light_names, workflow=workflow, dtype=dtype)
+            pipe.load_components(names=light_names, dtype=dtype)
 
         state = self._populate_state(pipe, kwargs)
 
@@ -1169,8 +1169,10 @@ class H3Engine:
             )
 
         progress(0.08, "codificando prompt…")
-        pipe, state = pipe.blocks.sub_blocks["before_encode"](pipe, state)
-        pipe, state = pipe.blocks.sub_blocks["text_encoder"](pipe, state)
+        with torch.no_grad():
+            if "before_encode" in pipe.blocks.sub_blocks:
+                pipe, state = pipe.blocks.sub_blocks["before_encode"](pipe, state)
+            pipe, state = pipe.blocks.sub_blocks["text_encoder"](pipe, state)
         for k in ("prompt_embeds", "text_token_tags"):
             if k in state.values and isinstance(state.values[k], torch.Tensor):
                 state.values[k] = state.values[k].detach().cpu()
@@ -1179,7 +1181,7 @@ class H3Engine:
         self._free_gpu()
 
         # 2. Codifica keyframes / referências no VAE (somente fl2va / ref2va)
-        if workflow != "t2va":
+        if workflow != "t2va" and "vae_encoder" in pipe.blocks.sub_blocks:
             progress(0.14, "codificando quadros/referências no VAE…")
             self._load_vaes(pipe, workflow, dtype)
             if hasattr(pipe, "vae") and pipe.vae is not None:
@@ -1189,7 +1191,8 @@ class H3Engine:
                     pipe.vae.to("cuda:0")
             if hasattr(pipe, "audio_vae") and pipe.audio_vae is not None and torch.cuda.is_available():
                 pipe.audio_vae.to("cuda:0")
-            pipe, state = pipe.blocks.sub_blocks["vae_encoder"](pipe, state)
+            with torch.no_grad():
+                pipe, state = pipe.blocks.sub_blocks["vae_encoder"](pipe, state)
             for k in ("condition_latents", "audio_condition_latents"):
                 v = state.values.get(k)
                 if isinstance(v, list):
@@ -1213,7 +1216,7 @@ class H3Engine:
                 pipe.update_components(transformer=tr)
         else:
             tr_name = "transformer_ref" if workflow == "ref2va" else "transformer"
-            pipe.load_components(names=[tr_name], workflow=workflow, dtype=dtype)
+            pipe.load_components(names=[tr_name], dtype=dtype)
 
         lora_loaded = False
         if lora_spec and hasattr(pipe, "load_lora_weights"):
@@ -1225,7 +1228,8 @@ class H3Engine:
 
         progress(0.25, "gerando vídeo + áudio…")
         try:
-            pipe, state = pipe.blocks.sub_blocks["denoise"](pipe, state)
+            with torch.no_grad():
+                pipe, state = pipe.blocks.sub_blocks["denoise"](pipe, state)
         finally:
             if lora_loaded:
                 try:
@@ -1254,7 +1258,8 @@ class H3Engine:
         if hasattr(pipe, "audio_vae") and pipe.audio_vae is not None and torch.cuda.is_available():
             pipe.audio_vae.to("cuda:0")
 
-        pipe, state = pipe.blocks.sub_blocks["decode"](pipe, state)
+        with torch.no_grad():
+            pipe, state = pipe.blocks.sub_blocks["decode"](pipe, state)
         res = {
             "videos": state.values.get("videos"),
             "audio": state.values.get("audio"),
@@ -1306,7 +1311,7 @@ class H3Engine:
                         skip.add("audio_vae")
                     support_names = [n for n in comp_names if n not in skip]
                     if support_names:
-                        pipe.load_components(names=support_names, workflow=workflow, dtype=dtype)
+                        pipe.load_components(names=support_names, dtype=dtype)
                 if self.text_file or self.text_repo:
                     self._load_text_encoder(pipe, dtype)
                 if self.vae_file or self.audio_vae_file:
