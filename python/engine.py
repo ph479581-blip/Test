@@ -603,9 +603,7 @@ def load_single_transformer_model(base_repo: str, file_path: str, dtype, use_hoo
         if has_curve:
             tr.time_embedder.to(head_dev)
 
-        meta_left = [n for n, t in list(tr.named_parameters()) + list(tr.named_buffers()) if getattr(t, "is_meta", False)]
-        if meta_left:
-            print(f"[H3Engine] AVISO meta em transformer: {meta_left[:8]}", flush=True)
+        _materialize_meta_tensors(tr, Path(file_path).name, dtype=dtype)
 
         on_gpu0 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 0)
         on_gpu1 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 1)
@@ -687,13 +685,32 @@ def load_single_video_vae_model(base_repo: str, file_path: str, dtype):
         rope_dim = int(head_dim * float(cfg.get("decoder_rope_dim_ratio", 0.75)))
         rope_theta = float(cfg.get("decoder_rope_theta", 100.0))
         vae.decoder.rope = type(vae.decoder.rope)(rope_dim, theta=rope_theta)
-    meta_left = [n for n, t in list(vae.named_parameters()) + list(vae.named_buffers()) if getattr(t, "is_meta", False)]
-    if meta_left:
-        print(f"[H3Engine] AVISO meta em Video VAE: {meta_left[:8]}", flush=True)
+    _materialize_meta_tensors(vae, "Video VAE", dtype=dtype)
     if hasattr(vae, "enable_tiling"):
         vae.enable_tiling()
     print(f"[H3Engine] Video VAE carregado: {Path(file_path).name} (faltando={len(missing)}, extras={len(unexpected)})", flush=True)
     return vae
+
+
+def _materialize_meta_tensors(mod, label: str, dtype=None):
+    """Materializa em CPU qualquer tensor/buffer residual em meta para evitar NotImplementedError em .to()."""
+    import torch
+    import torch.nn as nn
+
+    fixed = []
+    for mod_name, sub in mod.named_modules():
+        for pname, p in list(sub._parameters.items()):
+            if p is not None and getattr(p, "is_meta", False):
+                dt = dtype if (dtype is not None and p.is_floating_point()) else p.dtype
+                sub._parameters[pname] = nn.Parameter(torch.zeros(p.shape, dtype=dt, device="cpu"), requires_grad=False)
+                fixed.append(f"{mod_name}.{pname}" if mod_name else pname)
+        for bname, b in list(sub._buffers.items()):
+            if b is not None and getattr(b, "is_meta", False):
+                dt = dtype if (dtype is not None and b.is_floating_point()) else b.dtype
+                sub._buffers[bname] = torch.zeros(b.shape, dtype=dt, device="cpu")
+                fixed.append(f"{mod_name}.{bname}" if mod_name else bname)
+    if fixed:
+        print(f"[H3Engine] Materializados {len(fixed)} tensores meta em {label}: {fixed[:8]}", flush=True)
 
 
 def load_single_audio_vae_model(base_repo: str, file_path: str):
@@ -701,10 +718,16 @@ def load_single_audio_vae_model(base_repo: str, file_path: str):
     import torch
     from diffusers import AutoencoderKLMiniMaxH3Audio
     from safetensors import safe_open
+    from torch.nn.utils import remove_weight_norm
 
     cfg = AutoencoderKLMiniMaxH3Audio.load_config(base_repo, subfolder="audio_vae")
-    with torch.device("meta"):
-        avae = AutoencoderKLMiniMaxH3Audio.from_config(cfg)
+    avae = AutoencoderKLMiniMaxH3Audio.from_config(cfg)
+    # O checkpoint Comfy-Org já traz `weight` dobrado (sem weight_g/weight_v)
+    for mod in avae.modules():
+        try:
+            remove_weight_norm(mod)
+        except ValueError:
+            pass
 
     state = {}
     with safe_open(file_path, framework="pt", device="cpu") as f:
@@ -715,6 +738,7 @@ def load_single_audio_vae_model(base_repo: str, file_path: str):
     missing, unexpected = avae.load_state_dict(state, strict=False, assign=True)
     state.clear()
     gc.collect()
+    _materialize_meta_tensors(avae, "Audio VAE", dtype=torch.float32)
     print(f"[H3Engine] Audio VAE carregado: {Path(file_path).name} (faltando={len(missing)}, extras={len(unexpected)})", flush=True)
     return avae
 
@@ -927,6 +951,7 @@ def load_single_text_encoder_model(base_repo: str, file_path: str, dtype, use_ho
 
         # Passa pela checagem num_hidden_layers > 50 do diffusers encoders.py
         te.config.text_config.num_hidden_layers = max(64, num_layers_ckpt + 1)
+        _materialize_meta_tensors(te, Path(file_path).name, dtype=dtype)
 
         on_gpu0 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 0)
         on_gpu1 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 1)
@@ -1171,6 +1196,7 @@ class H3Engine:
         state = self._populate_state(pipe, kwargs)
 
         # 1. Prepara prompt / referências e codifica texto (Qwen3-VL-32B)
+        print("[H3Engine] Estágio 1/4: Text Encoder", flush=True)
         progress(0.03, "carregando codificador Qwen3-VL…")
         self._load_text_encoder(pipe, dtype)
         if not (self.text_repo or self.text_file) and torch.cuda.is_available():
@@ -1198,6 +1224,7 @@ class H3Engine:
 
         # 2. Codifica keyframes / referências no VAE (somente fl2va / ref2va)
         if workflow != "t2va" and "vae_encoder" in pipe.blocks.sub_blocks:
+            print("[H3Engine] Estágio 2/4: VAE Encoder", flush=True)
             progress(0.14, "codificando quadros/referências no VAE…")
             self._load_vaes(pipe, workflow, dtype)
             if hasattr(pipe, "vae") and pipe.vae is not None:
@@ -1217,6 +1244,7 @@ class H3Engine:
             self._free_gpu()
 
         # 3. Denoising com checkpoint MiniMax-H3 / Dasiwa / PinkCherry / 10Eros
+        print(f"[H3Engine] Estágio 3/4: Denoise ({self.repo})", flush=True)
         progress(0.18, f"carregando {self.repo} na GPU…")
         if self.transformer_file and os.path.isfile(self.transformer_file):
             is_ref_ckpt = "ref2va" in Path(self.transformer_file).name.lower()
@@ -1264,6 +1292,7 @@ class H3Engine:
         self._free_gpu()
 
         # 4. Decodificação final de Vídeo + Áudio
+        print("[H3Engine] Estágio 4/4: VAE Decode", flush=True)
         progress(0.88, "decodificando vídeo e áudio no VAE…")
         self._load_vaes(pipe, workflow, dtype)
         if hasattr(pipe, "vae") and pipe.vae is not None:
