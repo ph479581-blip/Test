@@ -1,0 +1,9 @@
+# O servidor e a interface não precisam de nada além do Python 3.10+.
+# Só o motor real do MiniMax-H3 precisa disto:
+torch
+diffusers>=0.40.0
+transformers
+accelerate
+torchao        # só se usar um repo quantizado (int8/fp8)
+Pillow
+# ffmpeg precisa estar instalado no sistema (usado no modo demo e para o mp4).

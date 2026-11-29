@@ -1,0 +1,77 @@
+export type GenerationMode = "t2va" | "fl2va" | "ref2va" | "image";
+
+export type ResolutionPresetKey =
+  | "draft"
+  | "hd"
+  | "vert"
+  | "sq"
+  | "auto"
+  | "custom";
+
+export interface UploadedFile {
+  name: string;
+  type: string;
+  data: string;
+  url: string;
+}
+
+export interface JobParams {
+  mode: GenerationMode;
+  prompt: string;
+  seconds?: number | null;
+  width?: number | null;
+  height?: number | null;
+  frames?: number | null;
+  seed?: number | null;
+  seed_used?: number | null;
+  steps?: number | null;
+  uploads?: string[];
+}
+
+export interface JobStatus {
+  id: string;
+  status: "queued" | "running" | "done" | "error";
+  progress: number;
+  message: string;
+  error?: string;
+  result?: {
+    file: string;
+    kind: "video" | "image";
+  };
+  created: number;
+  started?: number;
+  params: JobParams;
+  queue_position: number | null;
+}
+
+export interface HistoryEntry {
+  id: string;
+  created: number;
+  took?: number;
+  file: string;
+  kind: "video" | "image";
+  params: JobParams;
+}
+
+export interface EngineStatus {
+  engine: "demo" | "h3" | string;
+  description: string;
+  repo?: string | null;
+  offload?: string | null;
+  busy: boolean;
+  bridgeMode: "local" | "remote" | "direct";
+  remoteUrl?: string;
+}
+
+export interface BridgeConfig {
+  mode: "local" | "remote";
+  remoteUrl: string;
+  hasToken: boolean;
+}
+
+export interface PythonKitFile {
+  filename: string;
+  title: string;
+  summary: string;
+  content: string;
+}

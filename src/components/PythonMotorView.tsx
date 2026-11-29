@@ -1,0 +1,433 @@
+import { useEffect, useState } from "react";
+import { Check, Copy, Download, Moon, Sun } from "lucide-react";
+import { PYTHON_KIT_FILES } from "../data/pythonKit";
+import type { BridgeConfig, EngineStatus } from "../types";
+
+interface PythonMotorViewProps {
+  status: EngineStatus;
+  onConfigSaved: () => Promise<void>;
+  theme: "dark" | "light";
+  onToggleTheme: () => void;
+}
+
+function downloadTextFile(filename: string, content: string) {
+  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export function PythonMotorView({
+  status,
+  onConfigSaved,
+  theme,
+  onToggleTheme,
+}: PythonMotorViewProps) {
+  const [config, setConfig] = useState<BridgeConfig>({
+    mode: "local",
+    remoteUrl: "",
+    hasToken: false,
+  });
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [remoteToken, setRemoteToken] = useState("");
+  const [selectedMode, setSelectedMode] = useState<"local" | "remote">("local");
+
+  const [testing, setTesting] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ kind: "ok" | "err"; text: string } | null>(
+    null
+  );
+
+  const [activeFile, setActiveFile] = useState(PYTHON_KIT_FILES[0].filename);
+  const [copiedFile, setCopiedFile] = useState<string | null>(null);
+
+  const isDirectPython = status.bridgeMode === "direct";
+
+  useEffect(() => {
+    if (isDirectPython) return;
+    void (async () => {
+      try {
+        const res = await fetch("/api/bridge/config");
+        if (!res.ok) return;
+        const data = (await res.json()) as BridgeConfig;
+        setConfig(data);
+        setSelectedMode(data.mode);
+        setRemoteUrl(data.remoteUrl || "");
+      } catch {
+        // Ignore load errors
+      }
+    })();
+  }, [isDirectPython]);
+
+  const handleTest = async () => {
+    setFeedback(null);
+    setTesting(true);
+    try {
+      const res = await fetch("/api/bridge/test", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          remoteUrl,
+          remoteToken: remoteToken === "" && config.hasToken ? undefined : remoteToken,
+        }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        status?: { engine?: string; repo?: string; offload?: string };
+      };
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || "Falha ao testar servidor.");
+      }
+      const eng = data.status?.engine || "desconhecido";
+      const repo = data.status?.repo ? ` · ${data.status.repo}` : "";
+      setFeedback({
+        kind: "ok",
+        text: `Conexão confirmada! Motor ativo: ${eng}${repo}.`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Não foi possível conectar.",
+      });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setFeedback(null);
+    setSaving(true);
+    try {
+      const res = await fetch("/api/bridge/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: selectedMode,
+          remoteUrl,
+          remoteToken:
+            selectedMode === "remote" && remoteToken === "" && config.hasToken
+              ? undefined
+              : remoteToken,
+        }),
+      });
+      const data = (await res.json()) as BridgeConfig & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || "Não foi possível salvar.");
+      }
+      setConfig(data);
+      await onConfigSaved();
+      setFeedback({
+        kind: "ok",
+        text:
+          data.mode === "remote"
+            ? "Modo remoto ativado. As gerações do Estúdio agora usam sua GPU."
+            : "Modo local integrado ativado.",
+      });
+    } catch (err) {
+      setFeedback({
+        kind: "err",
+        text: err instanceof Error ? err.message : "Erro ao salvar configuração.",
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const currentKitFile =
+    PYTHON_KIT_FILES.find((f) => f.filename === activeFile) || PYTHON_KIT_FILES[0];
+
+  const handleCopyCode = async () => {
+    try {
+      await navigator.clipboard.writeText(currentKitFile.content);
+      setCopiedFile(currentKitFile.filename);
+      window.setTimeout(() => setCopiedFile(null), 1800);
+    } catch {
+      // Ignore clipboard failure
+    }
+  };
+
+  return (
+    <div className="max-w-[1440px] mx-auto px-6 py-6 grid grid-cols-1 lg:grid-cols-[440px_1fr] gap-6 items-start">
+      {/* Left: Engine Connection, Kaggle Notebook Download & Interface Preferences */}
+      <div className="flex flex-col gap-6">
+        <section className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-6 flex flex-col gap-5">
+          {isDirectPython ? (
+            <>
+              <div>
+                <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-[#F1F3F6]">
+                  Servidor Python ativo (Notebook / GPU)
+                </h1>
+                <p className="text-sm text-neutral-500 dark:text-[#8E96A4] mt-1 leading-relaxed">
+                  Esta interface está rodando diretamente no servidor Python do seu ambiente com GPU, sem precisar de ponte ou ComfyUI.
+                </p>
+              </div>
+              <div className="rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732] p-4 flex flex-col gap-2 text-xs font-mono tabular-nums text-neutral-600 dark:text-[#949BA8]">
+                <div>
+                  motor: <span className="text-neutral-900 dark:text-[#E8EBEF]">{status.engine}</span>
+                </div>
+                {status.repo && (
+                  <div>
+                    repositório: <span className="text-neutral-900 dark:text-[#E8EBEF]">{status.repo}</span>
+                  </div>
+                )}
+                {status.offload && (
+                  <div>
+                    offload: <span className="text-neutral-900 dark:text-[#E8EBEF]">{status.offload}</span>
+                  </div>
+                )}
+              </div>
+            </>
+          ) : (
+            <>
+              <div>
+                <h1 className="font-display text-lg font-semibold text-neutral-900 dark:text-[#F1F3F6]">
+                  Conexão do Motor H3
+                </h1>
+                <p className="text-sm text-neutral-500 dark:text-[#8E96A4] mt-1 leading-relaxed">
+                  Use o modo de demonstração integrado para testar o fluxo ou aponte o H3 Studio para o servidor Python rodando no Kaggle, Colab ou na sua GPU.
+                </p>
+              </div>
+
+              <div className="grid grid-cols-2 gap-1.5 p-1 bg-neutral-100 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732] rounded-lg">
+                <button
+                  type="button"
+                  onClick={() => setSelectedMode("local")}
+                  className={`px-3 py-2 text-xs font-medium rounded-md cursor-pointer transition-colors whitespace-nowrap ${
+                    selectedMode === "local"
+                      ? "bg-[#5B7CFA] text-white"
+                      : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
+                  }`}
+                >
+                  Demo Integrado
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedMode("remote")}
+                  className={`px-3 py-2 text-xs font-medium rounded-md cursor-pointer transition-colors whitespace-nowrap ${
+                    selectedMode === "remote"
+                      ? "bg-[#5B7CFA] text-white"
+                      : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
+                  }`}
+                >
+                  MiniMax-H3 (Python)
+                </button>
+              </div>
+
+              {selectedMode === "remote" && (
+                <div className="flex flex-col gap-4">
+                  <div>
+                    <label
+                      htmlFor="remote-url"
+                      className="block text-xs font-medium text-neutral-600 dark:text-[#949BA8] mb-1.5"
+                    >
+                      URL do servidor Python (ou túnel trycloudflare)
+                    </label>
+                    <input
+                      id="remote-url"
+                      type="url"
+                      value={remoteUrl}
+                      onChange={(e) => setRemoteUrl(e.target.value)}
+                      placeholder="https://xxxx.trycloudflare.com ou http://127.0.0.1:7860"
+                      className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3 py-2 text-sm text-neutral-900 dark:text-[#E8EBEF] focus:outline-2 focus:outline-[#5B7CFA]"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="remote-token"
+                      className="block text-xs font-medium text-neutral-600 dark:text-[#949BA8] mb-1.5"
+                    >
+                      Token H3_TOKEN (opcional)
+                    </label>
+                    <input
+                      id="remote-token"
+                      type="password"
+                      value={remoteToken}
+                      onChange={(e) => setRemoteToken(e.target.value)}
+                      placeholder={
+                        config.hasToken
+                          ? "Token salvo (digite para alterar)"
+                          : "Deixe vazio se local"
+                      }
+                      className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-3 py-2 text-sm text-neutral-900 dark:text-[#E8EBEF] focus:outline-2 focus:outline-[#5B7CFA]"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {feedback && (
+                <div
+                  className={`rounded-lg border p-3 text-xs leading-relaxed ${
+                    feedback.kind === "ok"
+                      ? "border-emerald-300 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300"
+                      : "border-red-300 dark:border-red-900/60 bg-red-50 dark:bg-red-950/30 text-red-700 dark:text-red-300"
+                  }`}
+                >
+                  {feedback.text}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2.5">
+                {selectedMode === "remote" && (
+                  <button
+                    type="button"
+                    disabled={testing || !remoteUrl.trim()}
+                    onClick={() => void handleTest()}
+                    className="px-4 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#2A303E] hover:border-[#5B7CFA] text-neutral-800 dark:text-[#E8EBEF] disabled:opacity-50 cursor-pointer"
+                  >
+                    {testing ? "Testando…" : "Testar conexão"}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => void handleSave()}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white disabled:opacity-50 cursor-pointer"
+                >
+                  {saving ? "Salvando…" : "Salvar e aplicar"}
+                </button>
+              </div>
+
+              <div className="pt-3 border-t border-neutral-100 dark:border-[#20242E] text-xs text-neutral-500 dark:text-[#8E96A4] leading-relaxed">
+                Estado atual:{" "}
+                <span className="text-neutral-800 dark:text-[#DDE1E8] font-medium">
+                  {status.description}
+                </span>
+              </div>
+            </>
+          )}
+        </section>
+
+        {!isDirectPython && (
+          <section className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-6 flex flex-col gap-3">
+            <div>
+              <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-[#F1F3F6]">
+                Notebook Kaggle &amp; Colab (GitHub + GPU)
+              </h2>
+              <p className="text-xs text-neutral-500 dark:text-[#8E96A4] mt-1 leading-relaxed">
+                Notebook adaptado para clonar este repositório do GitHub no Kaggle, compilar a interface e subir o servidor MiniMax-H3 automaticamente.
+              </p>
+            </div>
+            <div>
+              <a
+                href="/api/notebook/download"
+                download="H3_Studio_Kaggle_Colab.ipynb"
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Baixar H3_Studio_Kaggle_Colab.ipynb</span>
+              </a>
+            </div>
+          </section>
+        )}
+
+        <section className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-6 flex items-center justify-between gap-4">
+          <div>
+            <h2 className="font-display text-sm font-semibold text-neutral-900 dark:text-[#F1F3F6]">
+              Aparência da interface
+            </h2>
+            <p className="text-xs text-neutral-500 dark:text-[#8E96A4] mt-0.5">
+              Alterne entre estúdio escuro de baixo brilho e tema claro.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#2A303E] bg-neutral-50 dark:bg-[#101218] text-neutral-800 dark:text-[#E8EBEF] hover:border-[#5B7CFA] cursor-pointer whitespace-nowrap shrink-0"
+          >
+            {theme === "dark" ? (
+              <>
+                <Sun className="w-3.5 h-3.5" />
+                <span>Tema claro</span>
+              </>
+            ) : (
+              <>
+                <Moon className="w-3.5 h-3.5" />
+                <span>Tema escuro</span>
+              </>
+            )}
+          </button>
+        </section>
+      </div>
+
+      {/* Right: Standalone Python Kit Viewer & Downloader */}
+      <section className="bg-white dark:bg-[#161920] border border-neutral-200 dark:border-[#232732] rounded-xl p-6 flex flex-col gap-5 min-w-0">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display text-lg font-semibold text-neutral-900 dark:text-[#F1F3F6]">
+              Kit Python Independente (MiniMax-H3)
+            </h2>
+            <p className="text-xs text-neutral-500 dark:text-[#8E96A4] mt-0.5">
+              Arquivos incluídos em <code className="font-mono">python/</code> no repositório para rodar localmente ou no Kaggle/Colab.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => void handleCopyCode()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#2A303E] hover:border-[#5B7CFA] text-neutral-800 dark:text-[#E8EBEF] cursor-pointer whitespace-nowrap"
+            >
+              {copiedFile === currentKitFile.filename ? (
+                <Check className="w-3.5 h-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {copiedFile === currentKitFile.filename ? "Copiado" : "Copiar"}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() =>
+                downloadTextFile(currentKitFile.filename, currentKitFile.content)
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white cursor-pointer whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>Baixar {currentKitFile.filename}</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732] rounded-lg overflow-x-auto">
+          {PYTHON_KIT_FILES.map((file) => {
+            const active = file.filename === currentKitFile.filename;
+            return (
+              <button
+                key={file.filename}
+                type="button"
+                onClick={() => setActiveFile(file.filename)}
+                className={`px-3 py-1.5 text-xs font-mono rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                  active
+                    ? "bg-white dark:bg-[#1E222C] text-neutral-950 dark:text-white shadow-xs"
+                    : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
+                }`}
+              >
+                {file.filename}
+              </button>
+            );
+          })}
+        </div>
+
+        <p className="text-xs text-neutral-600 dark:text-[#949BA8]">
+          <strong className="text-neutral-900 dark:text-[#E8EBEF] font-medium">
+            {currentKitFile.title}:
+          </strong>{" "}
+          {currentKitFile.summary}
+        </p>
+
+        <pre className="rounded-lg bg-neutral-950 text-[#D7DCE5] p-4 text-xs font-mono leading-relaxed overflow-auto max-h-[540px] border border-neutral-800">
+          <code>{currentKitFile.content}</code>
+        </pre>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>H3 Studio</title>
+<style>
+:root{
+  --bg:#0e0f12; --panel:#16181d; --panel2:#1d2027; --line:#2a2e37; --text:#e8eaee; --muted:#8b92a0;
+  --accent:#7c9cff; --accent2:#5b7cf0; --ok:#4ade80; --err:#f87171; --r:12px;
+}
+@media (prefers-color-scheme: light){
+  :root{--bg:#f4f5f7;--panel:#fff;--panel2:#f0f1f4;--line:#dcdfe6;--text:#1b1d22;--muted:#6b7280;--accent:#4f6df0;--accent2:#3c58d6}
+}
+*{box-sizing:border-box}
+html,body{height:100%}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:1px solid var(--line)}
+header h1{font-size:17px;margin:0;font-weight:650;letter-spacing:.2px}
+.badge{font-size:12px;padding:3px 9px;border-radius:99px;background:var(--panel2);border:1px solid var(--line);color:var(--muted)}
+.badge.demo{color:#fbbf24;border-color:#fbbf2466}
+.badge.live{color:var(--ok);border-color:#4ade8055}
+main{display:grid;grid-template-columns:400px 1fr;gap:16px;padding:16px 20px;height:calc(100% - 55px)}
+@media (max-width:900px){main{grid-template-columns:1fr;height:auto}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);padding:16px}
+.left{overflow:auto;display:flex;flex-direction:column;gap:14px}
+.right{overflow:auto;display:flex;flex-direction:column;gap:16px}
+label.t{display:block;font-size:12px;color:var(--muted);margin:0 0 6px;text-transform:uppercase;letter-spacing:.6px}
+.seg{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;background:var(--panel2);padding:4px;border-radius:10px;border:1px solid var(--line)}
+.seg button{background:none;border:0;color:var(--muted);padding:8px 4px;border-radius:7px;cursor:pointer;font:inherit;font-size:13px}
+.seg button.on{background:var(--accent);color:#fff}
+textarea,input,select{width:100%;background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:9px;padding:9px 11px;font:inherit}
+textarea{min-height:150px;resize:vertical}
+textarea:focus,input:focus,select:focus{outline:2px solid var(--accent);outline-offset:-1px}
+.row{display:flex;gap:10px}.row>*{flex:1}
+.drop{border:1.5px dashed var(--line);border-radius:10px;padding:12px;text-align:center;color:var(--muted);cursor:pointer;font-size:13px;position:relative;min-height:64px;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px}
+.drop.over{border-color:var(--accent);color:var(--text)}
+.drop img{max-height:90px;max-width:100%;border-radius:7px}
+.drop .x{position:absolute;top:6px;right:8px;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:99px;width:22px;height:22px;line-height:18px;cursor:pointer}
+.refs{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.ref{display:flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);border-radius:9px;padding:6px 8px;font-size:13px}
+.ref .n{color:var(--muted);width:18px}.ref .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ref button{background:none;border:0;color:var(--muted);cursor:pointer;padding:2px 5px;font-size:14px}
+.ref img{width:30px;height:30px;object-fit:cover;border-radius:5px}
+.small{font-size:12px;color:var(--muted)}
+.gen{width:100%;padding:13px;border:0;border-radius:11px;background:var(--accent);color:#fff;font:inherit;font-weight:650;font-size:15px;cursor:pointer}
+.gen:hover{background:var(--accent2)}.gen:disabled{opacity:.55;cursor:wait}
+details summary{cursor:pointer;color:var(--muted);font-size:13px}
+.stage{display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;min-height:320px}
+.stage video,.stage img.out{max-width:100%;max-height:62vh;border-radius:10px;background:#000}
+.empty{color:var(--muted);text-align:center}
+.bar{width:100%;height:8px;background:var(--panel2);border-radius:99px;overflow:hidden;border:1px solid var(--line)}
+.bar>i{display:block;height:100%;width:0;background:var(--accent);transition:width .4s}
+.bar.ind>i{width:35%;animation:ind 1.3s ease-in-out infinite}
+@keyframes ind{0%{margin-left:-35%}100%{margin-left:100%}}
+.err{color:var(--err);white-space:pre-wrap;font-size:13px;text-align:left;width:100%}
+.meta{width:100%;display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:13px;color:var(--muted)}
+.meta .pr{flex-basis:100%;color:var(--text);max-height:4.4em;overflow:auto;white-space:pre-wrap}
+.btn{background:var(--panel2);border:1px solid var(--line);color:var(--text);padding:6px 11px;border-radius:8px;cursor:pointer;font:inherit;font-size:13px;text-decoration:none}
+.btn:hover{border-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}
+.item{background:var(--panel2);border:1px solid var(--line);border-radius:10px;overflow:hidden;cursor:pointer;position:relative}
+.item:hover,.item.sel{border-color:var(--accent)}
+.item video,.item img{display:block;width:100%;aspect-ratio:16/10;object-fit:cover;background:#000}
+.item .cap{padding:6px 8px;font-size:12px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hidden{display:none!important}
+</style>
+</head>
+<body>
+<header>
+  <h1>H3 Studio</h1>
+  <span id="eng" class="badge">…</span>
+  <span id="queue" class="badge hidden"></span>
+</header>
+
+<main>
+<section class="left">
+  <div class="card">
+    <div class="seg" id="modes">
+      <button data-m="t2va" class="on">Texto → Vídeo</button>
+      <button data-m="fl2va">Imagem → Vídeo</button>
+      <button data-m="ref2va">Referências</button>
+      <button data-m="image">Imagem</button>
+    </div>
+
+    <div style="margin-top:14px">
+      <label class="t" for="prompt">Prompt</label>
+      <textarea id="prompt" placeholder="Descreva a cena, a câmera, o som…"></textarea>
+    </div>
+
+    <div id="p-fl2va" class="hidden" style="margin-top:12px">
+      <div class="row">
+        <div><label class="t">Primeiro quadro</label><div class="drop" id="dz-first" data-slot="first"></div></div>
+        <div><label class="t">Último quadro (opcional)</label><div class="drop" id="dz-last" data-slot="last"></div></div>
+      </div>
+    </div>
+
+    <div id="p-ref2va" class="hidden" style="margin-top:12px">
+      <label class="t">Referências (a ordem importa)</label>
+      <div class="drop" id="dz-refs">Arraste ou clique: imagens, vídeo, áudio</div>
+      <div class="refs" id="reflist"></div>
+    </div>
+    <input type="file" id="file" class="hidden">
+  </div>
+
+  <div class="card">
+    <div class="row" id="vid-opts">
+      <div>
+        <label class="t" for="secs">Duração: <b id="secsv">5</b>s</label>
+        <input type="range" id="secs" min="5" max="15" step="1" value="5">
+      </div>
+    </div>
+    <div style="margin-top:12px">
+      <label class="t" for="res">Resolução</label>
+      <select id="res"></select>
+      <div class="row hidden" id="custom" style="margin-top:8px">
+        <input id="w" type="number" min="64" step="32" placeholder="largura">
+        <input id="h" type="number" min="64" step="32" placeholder="altura">
+      </div>
+      <div class="small" style="margin-top:5px">Vira múltiplo de 32 automaticamente.</div>
+    </div>
+    <details style="margin-top:12px">
+      <summary>Avançado</summary>
+      <div class="row" style="margin-top:10px">
+        <div><label class="t" for="seed">Seed (-1 = aleatória)</label>
+          <div class="row" style="gap:6px"><input id="seed" type="number" value="-1"><button class="btn" id="dice" type="button" style="flex:0 0 auto">🎲</button></div></div>
+        <div><label class="t" for="steps">Passos (vazio = padrão)</label><input id="steps" type="number" min="1" placeholder="padrão"></div>
+      </div>
+    </details>
+  </div>
+
+  <button class="gen" id="go">Gerar</button>
+</section>
+
+<section class="right">
+  <div class="card stage" id="stage"><div class="empty">Sua geração aparece aqui.</div></div>
+  <div class="card">
+    <label class="t">Histórico</label>
+    <div class="grid" id="hist"></div>
+    <div class="empty small" id="hist-empty">Nada ainda.</div>
+  </div>
+</section>
+</main>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { mode:'t2va', first:null, last:null, refs:[], current:null };
+const RES = {
+  draft:  ['Rascunho 16:9 · 480×288', 480, 288],
+  hd:     ['16:9 · 1280×704', 1280, 704],
+  vert:   ['9:16 · 704×1280', 704, 1280],
+  sq:     ['1:1 · 768×768', 768, 768],
+  auto:   ['Automática (do quadro inicial)', null, null],
+  custom: ['Personalizada…', null, null],
+};
+$('#res').innerHTML = Object.entries(RES).map(([k,v]) => `<option value="${k}">${v[0]}</option>`).join('');
+$('#res').value = 'draft';
+
+// ---- persistência leve (try/catch: pode estar indisponível)
+const save = () => { try { localStorage.setItem('h3s', JSON.stringify({
+  mode:state.mode, prompt:$('#prompt').value, secs:$('#secs').value, res:$('#res').value, w:$('#w').value, h:$('#h').value })); } catch(e){} };
+try { const s = JSON.parse(localStorage.getItem('h3s')||'null'); if (s){
+  $('#prompt').value = s.prompt||''; $('#secs').value = s.secs||5; $('#res').value = s.res||'draft';
+  $('#w').value = s.w||''; $('#h').value = s.h||''; state.mode = s.mode||'t2va'; } } catch(e){}
+
+function setMode(m){
+  state.mode = m;
+  document.querySelectorAll('#modes button').forEach(b => b.classList.toggle('on', b.dataset.m === m));
+  $('#p-fl2va').classList.toggle('hidden', m !== 'fl2va');
+  $('#p-ref2va').classList.toggle('hidden', m !== 'ref2va');
+  $('#vid-opts').classList.toggle('hidden', m === 'image');
+  $('#res').querySelector('option[value=auto]').hidden = !(m === 'fl2va' || m === 'ref2va');
+  if (m === 'image' && $('#res').value === 'draft') $('#res').value = 'sq';
+  $('#go').textContent = m === 'image' ? 'Gerar imagem' : 'Gerar vídeo';
+  syncRes(); save();
+}
+document.querySelectorAll('#modes button').forEach(b => b.onclick = () => setMode(b.dataset.m));
+function syncRes(){ $('#custom').classList.toggle('hidden', $('#res').value !== 'custom'); }
+$('#res').onchange = () => { syncRes(); save(); };
+$('#secs').oninput = () => { $('#secsv').textContent = $('#secs').value; save(); };
+$('#prompt').oninput = save; $('#w').oninput = save; $('#h').oninput = save;
+$('#dice').onclick = () => $('#seed').value = Math.floor(Math.random()*2147483647);
+$('#secsv').textContent = $('#secs').value;
+
+// ---- arquivos
+const readFile = f => new Promise((ok, no) => { const r = new FileReader();
+  r.onload = () => ok({ name:f.name, type:f.type, data:r.result, url:URL.createObjectURL(f) }); r.onerror = no; r.readAsDataURL(f); });
+let pick = null;
+const fileIn = $('#file');
+fileIn.onchange = async () => { if (!fileIn.files.length || !pick) return; const fs=[...fileIn.files]; fileIn.value=''; await pick(fs); };
+function wireDrop(el, accept, multiple, handler){
+  el.onclick = e => { if (e.target.classList.contains('x')) return; pick = handler; fileIn.accept = accept; fileIn.multiple = multiple; fileIn.click(); };
+  el.ondragover = e => { e.preventDefault(); el.classList.add('over'); };
+  el.ondragleave = () => el.classList.remove('over');
+  el.ondrop = async e => { e.preventDefault(); el.classList.remove('over'); await handler([...e.dataTransfer.files]); };
+}
+function paintSlot(slot){
+  const el = slot === 'first' ? $('#dz-first') : $('#dz-last'), f = state[slot];
+  el.innerHTML = f ? `<img src="${f.url}" alt=""><button class="x" title="remover">×</button>` : '+ imagem';
+  if (f) el.querySelector('.x').onclick = ev => { ev.stopPropagation(); state[slot] = null; paintSlot(slot); };
+}
+['first','last'].forEach(slot => {
+  wireDrop(slot==='first'?$('#dz-first'):$('#dz-last'), 'image/*', false, async fs => { state[slot] = await readFile(fs[0]); paintSlot(slot); });
+  paintSlot(slot);
+});
+function paintRefs(){
+  $('#reflist').innerHTML = state.refs.map((r,i) => {
+    const th = r.type.startsWith('image') ? `<img src="${r.url}" alt="">` : (r.type.startsWith('video') ? '🎬' : '🎵');
+    return `<div class="ref"><span class="n">${i+1}</span>${th}<span class="nm">${r.name}</span>
+      <button data-a="up" data-i="${i}">↑</button><button data-a="dn" data-i="${i}">↓</button><button data-a="rm" data-i="${i}">×</button></div>`; }).join('');
+  $('#reflist').querySelectorAll('button').forEach(b => b.onclick = () => {
+    const i = +b.dataset.i, a = b.dataset.a, L = state.refs;
+    if (a==='rm') L.splice(i,1);
+    if (a==='up' && i>0) [L[i-1],L[i]] = [L[i],L[i-1]];
+    if (a==='dn' && i<L.length-1) [L[i+1],L[i]] = [L[i],L[i+1]];
+    paintRefs(); });
+}
+wireDrop($('#dz-refs'), 'image/*,video/*,audio/*', true, async fs => { for (const f of fs) state.refs.push(await readFile(f)); paintRefs(); });
+
+// ---- geração
+const fmt = s => s >= 60 ? `${Math.floor(s/60)}m ${Math.round(s%60)}s` : `${Math.round(s)}s`;
+function showStage(html){ $('#stage').innerHTML = html; }
+function mediaHTML(e){
+  const src = '/outputs/' + e.file;
+  return (e.kind === 'video'
+    ? `<video src="${src}" controls loop autoplay playsinline></video>`
+    : `<img class="out" src="${src}" alt="">`) + `
+    <div class="meta"><div class="pr"></div>
+      <span>${e.params.mode} · seed ${e.params.seed_used ?? e.params.seed} · ${e.took ?? ''}s</span>
+      <a class="btn" href="${src}" download>Baixar</a>
+      <button class="btn" id="reuse">Reusar configurações</button>
+      <button class="btn" id="del">Apagar</button></div>`;
+}
+function show(e){
+  state.current = e.id;
+  showStage(mediaHTML(e));
+  $('#stage .pr').textContent = e.params.prompt;
+  $('#reuse').onclick = () => { $('#prompt').value = e.params.prompt; $('#seed').value = e.params.seed_used ?? -1;
+    if (e.params.seconds) { $('#secs').value = e.params.seconds; $('#secsv').textContent = e.params.seconds; } setMode(e.params.mode); };
+  $('#del').onclick = async () => { if (!confirm('Apagar este arquivo?')) return; await fetch('/api/history/'+e.id, {method:'DELETE'});
+    showStage('<div class="empty">Apagado.</div>'); loadHist(); };
+  document.querySelectorAll('.item').forEach(i => i.classList.toggle('sel', i.dataset.id === e.id));
+}
+async function loadHist(){
+  const h = await (await fetch('/api/history')).json();
+  $('#hist-empty').classList.toggle('hidden', h.length > 0);
+  $('#hist').innerHTML = h.map(e => `<div class="item" data-id="${e.id}">
+    ${e.kind==='video' ? `<video src="/outputs/${e.file}#t=0.1" muted preload="metadata"></video>` : `<img src="/outputs/${e.file}" alt="">`}
+    <div class="cap">${e.params.prompt.replace(/</g,'&lt;')}</div></div>`).join('');
+  document.querySelectorAll('.item').forEach(el => el.onclick = () => show(h.find(x => x.id === el.dataset.id)));
+  return h;
+}
+
+async function go(){
+  const prompt = $('#prompt').value.trim();
+  if (!prompt) return showStage('<div class="err">Escreva um prompt primeiro.</div>');
+  const m = state.mode;
+  if (m === 'fl2va' && !state.first && !state.last) return showStage('<div class="err">Envie o primeiro e/ou o último quadro.</div>');
+  if (m === 'ref2va' && !state.refs.length) return showStage('<div class="err">Envie ao menos uma referência.</div>');
+
+  const r = $('#res').value; let w = RES[r][1], h = RES[r][2];
+  if (r === 'custom') { w = +$('#w').value || null; h = +$('#h').value || null; }
+  const body = { mode:m, prompt, seconds:+$('#secs').value, width:w, height:h, seed:+$('#seed').value,
+    steps: $('#steps').value ? +$('#steps').value : null };
+  if (m === 'fl2va') { if (state.first) body.image = {name:state.first.name, data:state.first.data};
+                       if (state.last) body.last_image = {name:state.last.name, data:state.last.data}; }
+  if (m === 'ref2va') body.refs = state.refs.map(x => ({name:x.name, type:x.type, data:x.data}));
+
+  $('#go').disabled = true;
+  showStage('<div class="empty">Enviando…</div>');
+  let jid;
+  try {
+    const res = await fetch('/api/generate', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+    const j = await res.json(); if (!res.ok) throw new Error(j.error || res.status); jid = j.id;
+  } catch (e) { $('#go').disabled = false; return showStage(`<div class="err">${e.message}</div>`); }
+  poll(jid);
+}
+async function poll(jid){
+  let job;
+  try { job = await (await fetch('/api/jobs/'+jid)).json(); }
+  catch (e) { return setTimeout(() => poll(jid), 2000); }
+  if (job.status === 'error'){ $('#go').disabled = false; $('#queue').classList.add('hidden');
+    return showStage(`<div class="err">Falhou:\n${job.error}</div>`); }
+  if (job.status === 'done'){ $('#go').disabled = false; $('#queue').classList.add('hidden');
+    const h = await loadHist(); const e = h.find(x => x.id === jid); if (e) show(e); return; }
+  const el = job.started ? Math.max(0, Date.now()/1000 - job.started) : 0;
+  const ind = job.progress < 0.06;
+  $('#queue').classList.toggle('hidden', job.status !== 'queued');
+  if (job.queue_position) $('#queue').textContent = 'fila: posição ' + job.queue_position;
+  showStage(`<div class="empty">${job.status==='queued' ? 'Na fila…' : job.message}</div>
+    <div class="bar ${ind?'ind':''}"><i style="width:${Math.round(job.progress*100)}%"></i></div>
+    <div class="small">${job.status==='running' ? 'decorrido ' + fmt(el) : ''}</div>`);
+  setTimeout(() => poll(jid), 1000);
+}
+$('#go').onclick = go;
+
+(async () => {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    const b = $('#eng'); b.textContent = s.engine === 'demo' ? 'MODO DEMO · sem GPU' : 'MiniMax-H3 · ' + (s.repo||'');
+    b.classList.add(s.engine === 'demo' ? 'demo' : 'live');
+  } catch(e){}
+  setMode(state.mode); loadHist();
+})();
+</script>
+</body>
+</html>
