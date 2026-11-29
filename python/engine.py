@@ -595,9 +595,17 @@ def load_single_transformer_model(base_repo: str, file_path: str, dtype, use_hoo
         assigned_state.clear()
         gc.collect()
 
+        # Garante buffer não persistente rope.inv_freq fora do dispositivo meta
+        if hasattr(tr, "rope"):
+            tr.rope.register_buffer("inv_freq", inv_freq.to(head_dev), persistent=False)
+
         # Move adaln_t_table do CurveTimeEmbedder para head_dev
         if has_curve:
             tr.time_embedder.to(head_dev)
+
+        meta_left = [n for n, t in list(tr.named_parameters()) + list(tr.named_buffers()) if getattr(t, "is_meta", False)]
+        if meta_left:
+            print(f"[H3Engine] AVISO meta em transformer: {meta_left[:8]}", flush=True)
 
         on_gpu0 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 0)
         on_gpu1 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 1)
@@ -647,7 +655,7 @@ def load_single_video_vae_model(base_repo: str, file_path: str, dtype):
                 continue
             t = f.get_tensor(sk)
             if t.is_floating_point():
-                t = t.to(dtype)
+                t = t.to(torch.float32 if sk.startswith("decoder.x_embedder.") else dtype)
             if ".attn.to_qkv." in sk:
                 reordered = _reorder_interleaved_qkv(t, num_heads, head_dim)
                 q, k, v = reordered.chunk(3, dim=0)
@@ -674,6 +682,14 @@ def load_single_video_vae_model(base_repo: str, file_path: str, dtype):
     missing, unexpected = vae.load_state_dict(state, strict=False, assign=True)
     state.clear()
     gc.collect()
+    # Recalcula buffer não persistente decoder.rope.inv_freq fora do dispositivo meta
+    if hasattr(vae, "decoder") and hasattr(vae.decoder, "rope"):
+        rope_dim = int(head_dim * float(cfg.get("decoder_rope_dim_ratio", 0.75)))
+        rope_theta = float(cfg.get("decoder_rope_theta", 100.0))
+        vae.decoder.rope = type(vae.decoder.rope)(rope_dim, theta=rope_theta)
+    meta_left = [n for n, t in list(vae.named_parameters()) + list(vae.named_buffers()) if getattr(t, "is_meta", False)]
+    if meta_left:
+        print(f"[H3Engine] AVISO meta em Video VAE: {meta_left[:8]}", flush=True)
     if hasattr(vae, "enable_tiling"):
         vae.enable_tiling()
     print(f"[H3Engine] Video VAE carregado: {Path(file_path).name} (faltando={len(missing)}, extras={len(unexpected)})", flush=True)
