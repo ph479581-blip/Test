@@ -192,6 +192,125 @@ def _patch_curve_adaln(transformer, table_tensor):
     norm_out.forward = _norm_out_fwd
 
 
+_NVFP4_E2M1_LUT = (
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+    -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+)
+_NVFP4_LUT_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _nvfp4_from_blocked(blocked_matrix, num_rows: int, num_cols: int):
+    n_rb = math.ceil(num_rows / 128)
+    n_cb = math.ceil(num_cols / 4)
+    step1 = blocked_matrix.reshape(-1, 32, 16)
+    step2 = step1.reshape(-1, 32, 4, 4).transpose(1, 2)
+    step3 = step2.reshape(n_rb, n_cb, 4, 32, 4)
+    step4 = step3.reshape(n_rb, n_cb, 128, 4)
+    step5 = step4.permute(0, 2, 1, 3)
+    return step5.reshape(n_rb * 128, n_cb * 4)[:num_rows, :num_cols]
+
+
+def _dequantize_nvfp4(qx, weight_scale, weight_scale_2, out_features: int, in_features: int, dtype):
+    import torch
+
+    key = (str(qx.device), str(dtype))
+    lut = _NVFP4_LUT_CACHE.get(key)
+    if lut is None:
+        lut = torch.tensor(_NVFP4_E2M1_LUT, dtype=dtype, device=qx.device)
+        _NVFP4_LUT_CACHE[key] = lut
+
+    lo = qx & 0x0F
+    hi = qx >> 4
+    unpacked = torch.stack([hi, lo], dim=-1).view(out_features, in_features).long()
+    vals = lut[unpacked].reshape(out_features, -1, 16)
+    unblocked = _nvfp4_from_blocked(weight_scale, out_features, in_features // 16)
+    total_scale = weight_scale_2.to(dtype) * unblocked.to(dtype)
+    return (vals * total_scale.unsqueeze(-1)).reshape(out_features, in_features)
+
+
+def _make_nvfp4_awq_linear_cls():
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class NVFP4AWQLinear(nn.Module):
+        """Mantém pesos compactados em NVFP4 (uint8 + block_scales fp8) + pre_quant_scale AWQ."""
+
+        def __init__(
+            self,
+            in_features: int,
+            out_features: int,
+            has_bias: bool = False,
+            has_pre_quant_scale: bool = False,
+        ):
+            super().__init__()
+            self.in_features = in_features
+            self.out_features = out_features
+            padded_rows = math.ceil(out_features / 128) * 128
+            padded_cols = math.ceil((in_features // 16) / 4) * 4
+            self.register_buffer("weight", torch.empty((out_features, in_features // 2), dtype=torch.uint8, device="meta"))
+            self.register_buffer(
+                "weight_scale",
+                torch.empty((padded_rows, padded_cols), dtype=torch.float8_e4m3fn, device="meta"),
+            )
+            self.register_buffer("weight_scale_2", torch.empty((), dtype=torch.float32, device="meta"))
+            if has_pre_quant_scale:
+                self.register_buffer("pre_quant_scale", torch.empty((in_features,), dtype=torch.float32, device="meta"))
+            else:
+                self.pre_quant_scale = None
+            if has_bias:
+                self.register_buffer("bias", torch.empty((out_features,), dtype=torch.float32, device="meta"))
+            else:
+                self.bias = None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            orig_dtype = x.dtype
+            dev = self.weight.device
+            if x.device != dev:
+                x = x.to(dev)
+            if self.pre_quant_scale is not None:
+                x = x * self.pre_quant_scale.to(device=dev, dtype=orig_dtype)
+            w = _dequantize_nvfp4(
+                self.weight,
+                self.weight_scale,
+                self.weight_scale_2,
+                self.out_features,
+                self.in_features,
+                orig_dtype,
+            )
+            b = self.bias.to(orig_dtype) if self.bias is not None else None
+            out = F.linear(x, w, b)
+            del w
+            return out
+
+    return NVFP4AWQLinear
+
+
+def _make_int8_embedding_cls():
+    import torch
+    import torch.nn as nn
+
+    class Int8Embedding(nn.Module):
+        """Embedding quantizado em int8 que dequantiza apenas os tokens consultados."""
+
+        def __init__(self, num_embeddings: int, embedding_dim: int, out_dtype):
+            super().__init__()
+            self.num_embeddings = num_embeddings
+            self.embedding_dim = embedding_dim
+            self.out_dtype = out_dtype
+            self.register_buffer("weight", torch.empty((num_embeddings, embedding_dim), dtype=torch.int8, device="meta"))
+            self.register_buffer("weight_scale", torch.empty((num_embeddings, 1), dtype=torch.float32, device="meta"))
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            dev = self.weight.device
+            ids = input_ids if input_ids.device == dev else input_ids.to(dev)
+            w = self.weight[ids].to(self.out_dtype)
+            s = self.weight_scale[ids].to(self.out_dtype)
+            return w * s
+
+    return Int8Embedding
+
+
 def _to_device(obj, device):
     import torch
 
@@ -201,6 +320,8 @@ def _to_device(obj, device):
         return tuple(_to_device(x, device) for x in obj)
     if isinstance(obj, list):
         return [_to_device(x, device) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _to_device(v, device) for k, v in obj.items()}
     return obj
 
 
@@ -582,6 +703,259 @@ def load_single_audio_vae_model(base_repo: str, file_path: str):
     return avae
 
 
+def _plan_te_block_devices(num_blocks: int, block_bytes: list[int], head_fixed_bytes: int = 0) -> list:
+    """Distribui blocos do Qwen3-VL entre GPUs considerando visual+embed_tokens já alocados na GPU 0."""
+    import torch
+
+    if not torch.cuda.is_available():
+        return [torch.device("cpu")] * num_blocks
+
+    n_gpus = torch.cuda.device_count()
+    budgets = []
+    for i in range(n_gpus):
+        free_b, total_b = torch.cuda.mem_get_info(i)
+        reserve = int(4.6 * 1e9) if i == 0 else int(3.2 * 1e9)
+        usable = max(0, min(free_b, total_b) - reserve)
+        if i == 0:
+            usable = max(0, usable - head_fixed_bytes)
+        budgets.append(usable)
+
+    assign = []
+    gpu_idx = 0
+    for i in range(num_blocks):
+        sz = block_bytes[i]
+        while gpu_idx < n_gpus and budgets[gpu_idx] < sz:
+            gpu_idx += 1
+        if gpu_idx < n_gpus:
+            assign.append(torch.device(f"cuda:{gpu_idx}"))
+            budgets[gpu_idx] -= sz
+        else:
+            assign.append(torch.device("cpu"))
+    return assign
+
+
+def _install_te_multi_gpu_hooks(layers, cpu_stream_device):
+    """Move ativações + kwargs (attention_mask, position_ids, position_embeddings) entre GPUs/CPU."""
+    import torch
+
+    def _module_device(mod):
+        for p in mod.parameters(recurse=True):
+            return p.device
+        for b in mod.buffers(recurse=True):
+            return b.device
+        return torch.device("cpu")
+
+    def _attach_gpu_move_hook(mod, target_dev):
+        def _pre(m, args, kwargs):
+            return _to_device(args, target_dev), _to_device(kwargs, target_dev)
+
+        mod.register_forward_pre_hook(_pre, with_kwargs=True)
+
+    def _attach_cpu_stream_hooks(mod, run_dev):
+        def _pre(m, args, kwargs):
+            m.to(run_dev)
+            return _to_device(args, run_dev), _to_device(kwargs, run_dev)
+
+        def _post(m, args, out):
+            m.to("cpu")
+            return out
+
+        mod.register_forward_pre_hook(_pre, with_kwargs=True)
+        mod.register_forward_hook(_post)
+
+    for layer in layers:
+        dev = _module_device(layer)
+        if dev.type == "cuda":
+            _attach_gpu_move_hook(layer, dev)
+        elif cpu_stream_device is not None:
+            _attach_cpu_stream_hooks(layer, cpu_stream_device)
+
+
+def load_single_text_encoder_model(base_repo: str, file_path: str, dtype, use_hooks: bool = True):
+    """Carrega qwen3vl_32b_minimax_h3_(nvfp4_awq|int8_convrot).safetensors (50 camadas) em streaming."""
+    import torch
+    import torch.nn as nn
+    from safetensors import safe_open
+    from transformers import AutoConfig, Qwen3VLForConditionalGeneration
+
+    Int8ConvRotLinear = _make_int8_convrot_linear_cls()
+    NVFP4AWQLinear = _make_nvfp4_awq_linear_cls()
+    Int8Embedding = _make_int8_embedding_cls()
+
+    cfg = AutoConfig.from_pretrained(base_repo, subfolder="text_encoder")
+
+    with safe_open(file_path, framework="pt", device="cpu") as f:
+        raw_keys = list(f.keys())
+        key_set = set(raw_keys)
+
+        layer_ids = [int(k.split(".")[2]) for k in raw_keys if k.startswith("model.layers.")]
+        num_layers_ckpt = (max(layer_ids) + 1) if layer_ids else 50
+        cfg.text_config.num_hidden_layers = num_layers_ckpt
+        cfg.text_config.tie_word_embeddings = False
+
+        with torch.device("meta"):
+            te = Qwen3VLForConditionalGeneration(cfg)
+
+        has_lang_sub = hasattr(te.model, "language_model")
+        lang_prefix = "model.language_model." if has_lang_sub else "model."
+        lang_root = te.model.language_model if has_lang_sub else te.model
+
+        # MiniMax-H3 lê hidden_states[50] sem RMSNorm final nem lm_head
+        lang_root.norm = nn.Identity()
+        te.lm_head = nn.Identity()
+
+        # Recalcula buffers não persistentes de RoPE fora do dispositivo meta
+        head_dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+        if hasattr(lang_root, "rotary_emb"):
+            lang_root.rotary_emb = type(lang_root.rotary_emb)(cfg.text_config).to(head_dev)
+        if hasattr(te.model, "visual") and hasattr(te.model.visual, "rotary_pos_emb"):
+            te.model.visual.rotary_pos_emb = type(te.model.visual.rotary_pos_emb)(cfg.vision_config).to(head_dev)
+
+        def _ckpt_mod_to_model_path(mod_key: str) -> str:
+            if mod_key == "model.embed_tokens":
+                return f"{lang_prefix}embed_tokens"
+            if mod_key.startswith("model.layers."):
+                return f"{lang_prefix}layers." + mod_key[len("model.layers.") :]
+            if mod_key.startswith("visual.") and hasattr(te.model, "visual"):
+                return f"model.{mod_key}"
+            return mod_key
+
+        # Lê metadados .comfy_quant e substitui camadas quantizadas antes de carregar tensores
+        for raw_k in raw_keys:
+            if not raw_k.endswith(".comfy_quant"):
+                continue
+            mod_key = raw_k[: -len(".comfy_quant")]
+            meta = json.loads(f.get_tensor(raw_k).cpu().numpy().tobytes().decode("utf-8"))
+            fmt = meta.get("format", "")
+            mod_path = _ckpt_mod_to_model_path(mod_key)
+            orig = _get_submodule(te, mod_path)
+
+            if mod_key == "model.embed_tokens" and fmt == "int8_tensorwise":
+                _set_submodule_attr(te, mod_path, Int8Embedding(orig.num_embeddings, orig.embedding_dim, dtype))
+            elif fmt == "nvfp4":
+                has_pqs = f"{mod_key}.pre_quant_scale" in key_set
+                _set_submodule_attr(
+                    te,
+                    mod_path,
+                    NVFP4AWQLinear(orig.in_features, orig.out_features, orig.bias is not None, has_pqs),
+                )
+            elif fmt == "int8_tensorwise":
+                convrot = bool(meta.get("convrot", False))
+                gsize = int(meta.get("convrot_groupsize", 256))
+                _set_submodule_attr(
+                    te,
+                    mod_path,
+                    Int8ConvRotLinear(orig.in_features, orig.out_features, orig.bias is not None, convrot, gsize),
+                )
+
+        # Estima bytes por camada e bytes fixos (visual + embed_tokens) na GPU 0
+        block_bytes = [0] * num_layers_ckpt
+        head_fixed_bytes = 0
+        for raw_k in raw_keys:
+            if raw_k.endswith((".comfy_quant", ".input_scale", ".scale_input")):
+                continue
+            sl = f.get_slice(raw_k)
+            nel = 1
+            for d in sl.get_shape():
+                nel *= d
+            dt_str = str(sl.get_dtype())
+            bpe = 1 if ("I8" in dt_str or "U8" in dt_str or "F8" in dt_str) else (4 if "F32" in dt_str else 2)
+            nbytes = nel * bpe
+            if raw_k.startswith("model.layers."):
+                idx = int(raw_k.split(".")[2])
+                block_bytes[idx] += nbytes
+            else:
+                head_fixed_bytes += nbytes
+
+        if use_hooks and torch.cuda.is_available():
+            block_devs = _plan_te_block_devices(num_layers_ckpt, block_bytes, head_fixed_bytes=head_fixed_bytes)
+        else:
+            block_devs = [torch.device("cpu")] * num_layers_ckpt
+            head_dev = torch.device("cpu")
+
+        def _ckpt_tensor_to_model_key(sk: str) -> str:
+            if sk.startswith("model.embed_tokens."):
+                return f"{lang_prefix}embed_tokens." + sk[len("model.embed_tokens.") :]
+            if sk.startswith("model.layers."):
+                return f"{lang_prefix}layers." + sk[len("model.layers.") :]
+            if sk.startswith("visual.") and hasattr(te.model, "visual"):
+                return f"model.{sk}"
+            return sk
+
+        def _target_device_for(sk: str) -> torch.device:
+            if sk.startswith("model.layers."):
+                return block_devs[int(sk.split(".")[2])]
+            return head_dev
+
+        state: dict[str, torch.Tensor] = {}
+        f8_dtype = getattr(torch, "float8_e4m3fn", None)
+        for raw_k in raw_keys:
+            if raw_k.endswith((".comfy_quant", ".input_scale", ".scale_input")):
+                continue
+            t = f.get_tensor(raw_k)
+            tk = _ckpt_tensor_to_model_key(raw_k)
+            dev = _target_device_for(raw_k)
+
+            if t.dtype in (torch.int8, torch.uint8) or (f8_dtype is not None and t.dtype == f8_dtype):
+                state[tk] = t.to(dev)
+            elif raw_k.endswith((".weight_scale", ".weight_scale_2")):
+                state[tk] = t.to(dtype=torch.float32, device=dev)
+            elif t.is_floating_point():
+                state[tk] = t.to(dtype=dtype, device=dev)
+            else:
+                state[tk] = t.to(dev)
+
+        missing, unexpected = te.load_state_dict(state, strict=False, assign=True)
+        state.clear()
+        gc.collect()
+
+        # Passa pela checagem num_hidden_layers > 50 do diffusers encoders.py
+        te.config.text_config.num_hidden_layers = max(64, num_layers_ckpt + 1)
+
+        on_gpu0 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 0)
+        on_gpu1 = sum(1 for d in block_devs if d.type == "cuda" and d.index == 1)
+        on_cpu = sum(1 for d in block_devs if d.type == "cpu")
+        print(
+            f"[H3Engine] Text Encoder {Path(file_path).name} carregado "
+            f"(faltando={len(missing)}, extras={len(unexpected)} | "
+            f"camadas gpu0={on_gpu0}, gpu1={on_gpu1}, cpu={on_cpu})",
+            flush=True,
+        )
+
+        if use_hooks and torch.cuda.is_available():
+            stream_dev = torch.device(f"cuda:{torch.cuda.device_count() - 1}")
+            _install_te_multi_gpu_hooks(lang_root.layers, stream_dev if on_cpu > 0 else None)
+
+    return te
+
+
+def _prepare_local_modular_repo(base_repo: str) -> str:
+    """Se base_repo for diretório local, garante que modular_model_index.json aponte localmente (zero downloads)."""
+    p = Path(base_repo)
+    if not p.is_dir():
+        return base_repo
+    abs_p = str(p.resolve())
+    for idx_name in ("modular_model_index.json", "model_index.json"):
+        idx_file = p / idx_name
+        if not idx_file.is_file():
+            continue
+        try:
+            data = json.loads(idx_file.read_text(encoding="utf-8"))
+            changed = False
+            for val in data.values():
+                if isinstance(val, list) and len(val) >= 3 and isinstance(val[2], dict):
+                    sub = val[2].get("subfolder")
+                    pm = val[2].get("pretrained_model_name_or_path")
+                    if sub and (p / sub).is_dir() and pm != abs_p:
+                        val[2]["pretrained_model_name_or_path"] = abs_p
+                        changed = True
+            if changed:
+                idx_file.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    return abs_p
+
+
 class DemoEngine:
     name = "demo"
     description = "Modo demo (sem GPU): gera arquivos de teste para validar o fluxo."
@@ -654,21 +1028,23 @@ class H3Engine:
     name = "h3"
 
     def __init__(self):
-        self.base_repo = os.environ.get("H3_REPO", "MiniMaxAI/MiniMax-H3")
+        self.base_repo = _prepare_local_modular_repo(os.environ.get("H3_REPO", "MiniMaxAI/MiniMax-H3"))
         self.text_repo = os.environ.get("H3_TEXT_REPO", "").strip()
+        self.text_file = os.environ.get("H3_TEXT_FILE", "").strip()
         self.vae_file = os.environ.get("H3_VAE_FILE", "").strip()
         self.audio_vae_file = os.environ.get("H3_AUDIO_VAE_FILE", "").strip()
         self.transformer_file = os.environ.get("H3_TRANSFORMER_FILE", "").strip()
         self.image_repo = os.environ.get("H3_IMAGE_REPO", "").strip()
         self.offload = os.environ.get("H3_OFFLOAD", "group")
         self.low_ram = use_low_ram_mode()
+        self.repo = Path(self.transformer_file).name if self.transformer_file else self.base_repo
+        is_turbo = "turbo" in self.repo.lower()
         default_steps_env = os.environ.get("H3_DEFAULT_STEPS", "").strip()
-        self.default_steps = int(default_steps_env) if default_steps_env else (8 if self.transformer_file else None)
+        self.default_steps = int(default_steps_env) if default_steps_env else (8 if is_turbo else None)
         default_guid_env = os.environ.get("H3_GUIDANCE", "").strip()
         self.default_guidance = float(default_guid_env) if default_guid_env else (1.0 if self.transformer_file else None)
-        self.repo = Path(self.transformer_file).name if self.transformer_file else self.base_repo
         self.description = (
-            f"10Eros-Max 8stepTurbo ({self.repo})"
+            f"MiniMax-H3 ({self.repo})"
             if self.transformer_file
             else f"MiniMax-H3 ({self.base_repo}) via diffusers."
         )
@@ -704,7 +1080,10 @@ class H3Engine:
             pass
 
     def _load_text_encoder(self, pipe, dtype):
-        if self.text_repo:
+        if self.text_file and os.path.isfile(self.text_file):
+            te = load_single_text_encoder_model(self.base_repo, self.text_file, dtype, use_hooks=True)
+            pipe.update_components(text_encoder=te)
+        elif self.text_repo:
             import torch
             from transformers import AutoConfig, Qwen3VLForConditionalGeneration
 
@@ -775,10 +1154,10 @@ class H3Engine:
 
         state = self._populate_state(pipe, kwargs)
 
-        # 1. Prepara prompt / referências e codifica texto (Qwen3-VL-32B 4-bit)
+        # 1. Prepara prompt / referências e codifica texto (Qwen3-VL-32B)
         progress(0.03, "carregando codificador Qwen3-VL…")
         self._load_text_encoder(pipe, dtype)
-        if not self.text_repo and torch.cuda.is_available():
+        if not (self.text_repo or self.text_file) and torch.cuda.is_available():
             from diffusers.hooks import apply_group_offloading
 
             apply_group_offloading(
@@ -818,16 +1197,20 @@ class H3Engine:
             pipe.update_components(vae=None, audio_vae=None)
             self._free_gpu()
 
-        # 3. Denoising com 10Eros-Max 8stepTurbo
-        progress(0.18, "carregando 10Eros-Max (int8) na GPU…")
+        # 3. Denoising com checkpoint MiniMax-H3 / Dasiwa / PinkCherry / 10Eros
+        progress(0.18, f"carregando {self.repo} na GPU…")
         if self.transformer_file and os.path.isfile(self.transformer_file):
-            if workflow == "ref2va":
+            is_ref_ckpt = "ref2va" in Path(self.transformer_file).name.lower()
+            if workflow == "ref2va" and not is_ref_ckpt:
                 raise RuntimeError(
-                    "O checkpoint 10Eros_Max_8stepTurbo suporta 'Texto -> Vídeo (t2va)' e 'Primeiro/Último Quadro (fl2va)'. "
-                    "O modo 'ref2va' exige os pesos separados transformer_ref."
+                    f"O checkpoint {self.repo} suporta 'Texto -> Vídeo (t2va)' e 'Primeiro/Último Quadro (fl2va)'. "
+                    "Para 'ref2va', selecione o modelo minimax_h3_ref2va_pruned_int8."
                 )
             tr = load_single_transformer_model(self.base_repo, self.transformer_file, dtype, use_hooks=True)
-            pipe.update_components(transformer=tr)
+            if workflow == "ref2va":
+                pipe.update_components(transformer_ref=tr)
+            else:
+                pipe.update_components(transformer=tr)
         else:
             tr_name = "transformer_ref" if workflow == "ref2va" else "transformer"
             pipe.load_components(names=[tr_name], workflow=workflow, dtype=dtype)
@@ -840,7 +1223,7 @@ class H3Engine:
                 pipe.fuse_lora(lora_scale=lora_spec[1])
             lora_loaded = True
 
-        progress(0.25, "gerando vídeo + áudio (8 passos Turbo)…")
+        progress(0.25, "gerando vídeo + áudio…")
         try:
             pipe, state = pipe.blocks.sub_blocks["denoise"](pipe, state)
         finally:
@@ -899,17 +1282,23 @@ class H3Engine:
             target_repo = self.image_repo or self.base_repo
             pipe = ModularPipeline.from_pretrained(target_repo, **kw)
             pipe.load_components(dtype=dtype)
-        elif workflow == "ref2va":
-            pipe = ModularPipeline.from_pretrained(self.base_repo, workflow="ref2va", **kw)
-            pipe.load_components(dtype=dtype)
         else:
             pipe = ModularPipeline.from_pretrained(self.base_repo, workflow=workflow, **kw)
-            if self.transformer_file and os.path.isfile(self.transformer_file):
-                progress(0.02, "carregando componentes base e 10Eros-Max int8…")
+            has_custom = bool(
+                (self.transformer_file and os.path.isfile(self.transformer_file))
+                or (self.text_file and os.path.isfile(self.text_file))
+                or self.text_repo
+                or self.vae_file
+                or self.audio_vae_file
+            )
+            if has_custom:
+                progress(0.02, f"carregando componentes base e {self.repo}…")
                 comp_names = getattr(pipe, "component_names", None)
                 if comp_names:
-                    skip = {"transformer", "transformer_ref"}
-                    if self.text_repo:
+                    skip = set()
+                    if self.transformer_file and os.path.isfile(self.transformer_file):
+                        skip.update({"transformer", "transformer_ref"})
+                    if self.text_repo or self.text_file:
                         skip.add("text_encoder")
                     if self.vae_file:
                         skip.add("vae")
@@ -918,17 +1307,21 @@ class H3Engine:
                     support_names = [n for n in comp_names if n not in skip]
                     if support_names:
                         pipe.load_components(names=support_names, workflow=workflow, dtype=dtype)
-                if self.text_repo:
+                if self.text_file or self.text_repo:
                     self._load_text_encoder(pipe, dtype)
                 if self.vae_file or self.audio_vae_file:
                     self._load_vaes(pipe, workflow, dtype)
-                tr = load_single_transformer_model(
-                    self.base_repo,
-                    self.transformer_file,
-                    dtype,
-                    use_hooks=(self.offload == "none"),
-                )
-                pipe.update_components(transformer=tr)
+                if self.transformer_file and os.path.isfile(self.transformer_file):
+                    tr = load_single_transformer_model(
+                        self.base_repo,
+                        self.transformer_file,
+                        dtype,
+                        use_hooks=(self.offload == "none"),
+                    )
+                    if workflow == "ref2va":
+                        pipe.update_components(transformer_ref=tr)
+                    else:
+                        pipe.update_components(transformer=tr)
             else:
                 pipe.load_components(workflow=workflow, dtype=dtype)
 
@@ -947,7 +1340,7 @@ class H3Engine:
             if tr is not None and not self.transformer_file:
                 tr.requires_grad_(False)
                 tr.enable_group_offload(offload_type="block_level", num_blocks_per_group=1, **dev)
-            if hasattr(pipe, "text_encoder") and pipe.text_encoder is not None and not self.text_repo:
+            if hasattr(pipe, "text_encoder") and pipe.text_encoder is not None and not (self.text_repo or self.text_file):
                 pipe.text_encoder.requires_grad_(False)
                 apply_group_offloading(pipe.text_encoder.model, offload_type="leaf_level", **dev)
             if hasattr(pipe, "vae") and pipe.vae is not None:
@@ -1043,7 +1436,7 @@ class H3Engine:
 
         lora_spec = (p["lora"], float(p.get("lora_scale") or 1.0)) if p.get("lora") else None
 
-        if self.low_ram and (self.transformer_file or self.text_repo):
+        if self.low_ram and (self.transformer_file or self.text_repo or self.text_file):
             results = self._run_low_ram(workflow, kwargs, lora_spec, progress)
         else:
             self._ensure(workflow, progress)
