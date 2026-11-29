@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import { Check, Copy, Download, Moon, Sun } from "lucide-react";
-import { PYTHON_KIT_FILES } from "../data/pythonKit";
-import type { BridgeConfig, EngineStatus } from "../types";
+import type { BridgeConfig, EngineStatus, PythonKitFile } from "../types";
 
 interface PythonMotorViewProps {
   status: EngineStatus;
@@ -10,8 +9,8 @@ interface PythonMotorViewProps {
   onToggleTheme: () => void;
 }
 
-function downloadTextFile(filename: string, content: string) {
-  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+function downloadBlobFile(filename: string, content: string, mimeType = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -43,10 +42,30 @@ export function PythonMotorView({
     null
   );
 
-  const [activeFile, setActiveFile] = useState(PYTHON_KIT_FILES[0].filename);
+  const [kitFiles, setKitFiles] = useState<PythonKitFile[]>([]);
+  const [activeFile, setActiveFile] = useState("server.py");
   const [copiedFile, setCopiedFile] = useState<string | null>(null);
+  const [notebookBusy, setNotebookBusy] = useState(false);
+  const [notebookCopied, setNotebookCopied] = useState(false);
+  const [notebookError, setNotebookError] = useState<string | null>(null);
 
   const isDirectPython = status.bridgeMode === "direct";
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await fetch("/api/python-kit");
+        if (!res.ok) return;
+        const files = (await res.json()) as PythonKitFile[];
+        if (Array.isArray(files) && files.length > 0) {
+          setKitFiles(files);
+          setActiveFile(files[0].filename);
+        }
+      } catch {
+        // Ignore load errors
+      }
+    })();
+  }, []);
 
   useEffect(() => {
     if (isDirectPython) return;
@@ -139,10 +158,60 @@ export function PythonMotorView({
     }
   };
 
+  const fetchValidatedNotebook = async (): Promise<string> => {
+    const res = await fetch("/api/notebook/download", { cache: "no-store" });
+    const raw = await res.text();
+    if (!res.ok) {
+      throw new Error(`Erro HTTP ${res.status} ao obter o notebook.`);
+    }
+    const parsed = JSON.parse(raw) as { cells?: unknown };
+    if (!parsed || !Array.isArray(parsed.cells)) {
+      throw new Error("O servidor não retornou um arquivo .ipynb válido.");
+    }
+    return raw;
+  };
+
+  const handleDownloadNotebook = async () => {
+    setNotebookError(null);
+    setNotebookBusy(true);
+    try {
+      const raw = await fetchValidatedNotebook();
+      downloadBlobFile(
+        "H3_Studio_Kaggle_Colab.ipynb",
+        raw,
+        "application/x-ipynb+json;charset=utf-8"
+      );
+    } catch (err) {
+      setNotebookError(
+        err instanceof Error ? err.message : "Não foi possível baixar o notebook."
+      );
+    } finally {
+      setNotebookBusy(false);
+    }
+  };
+
+  const handleCopyNotebook = async () => {
+    setNotebookError(null);
+    setNotebookBusy(true);
+    try {
+      const raw = await fetchValidatedNotebook();
+      await navigator.clipboard.writeText(raw);
+      setNotebookCopied(true);
+      window.setTimeout(() => setNotebookCopied(false), 1800);
+    } catch (err) {
+      setNotebookError(
+        err instanceof Error ? err.message : "Não foi possível copiar o notebook."
+      );
+    } finally {
+      setNotebookBusy(false);
+    }
+  };
+
   const currentKitFile =
-    PYTHON_KIT_FILES.find((f) => f.filename === activeFile) || PYTHON_KIT_FILES[0];
+    kitFiles.find((f) => f.filename === activeFile) || kitFiles[0] || null;
 
   const handleCopyCode = async () => {
+    if (!currentKitFile) return;
     try {
       await navigator.clipboard.writeText(currentKitFile.content);
       setCopiedFile(currentKitFile.filename);
@@ -311,18 +380,36 @@ export function PythonMotorView({
                 Notebook Kaggle &amp; Colab (GitHub + GPU)
               </h2>
               <p className="text-xs text-neutral-500 dark:text-[#8E96A4] mt-1 leading-relaxed">
-                Notebook adaptado para clonar este repositório do GitHub no Kaggle, compilar a interface e subir o servidor MiniMax-H3 automaticamente.
+                Arquivo <code className="font-mono">notebooks/H3_Studio_Kaggle_Colab.ipynb</code> pronto para importar no Kaggle ou Colab e rodar direto do seu GitHub.
               </p>
             </div>
-            <div>
-              <a
-                href="/api/notebook/download"
-                download="H3_Studio_Kaggle_Colab.ipynb"
-                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white whitespace-nowrap"
+            {notebookError && (
+              <p className="text-xs text-red-600 dark:text-red-400">{notebookError}</p>
+            )}
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={notebookBusy}
+                onClick={() => void handleDownloadNotebook()}
+                className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white whitespace-nowrap cursor-pointer disabled:opacity-50"
               >
                 <Download className="w-3.5 h-3.5" />
-                <span>Baixar H3_Studio_Kaggle_Colab.ipynb</span>
-              </a>
+                <span>{notebookBusy ? "Preparando…" : "Baixar .ipynb"}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={notebookBusy}
+                onClick={() => void handleCopyNotebook()}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#2A303E] hover:border-[#5B7CFA] text-neutral-800 dark:text-[#E8EBEF] whitespace-nowrap cursor-pointer disabled:opacity-50"
+              >
+                {notebookCopied ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>{notebookCopied ? "JSON copiado" : "Copiar JSON"}</span>
+              </button>
             </div>
           </section>
         )}
@@ -368,65 +455,75 @@ export function PythonMotorView({
             </p>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => void handleCopyCode()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#2A303E] hover:border-[#5B7CFA] text-neutral-800 dark:text-[#E8EBEF] cursor-pointer whitespace-nowrap"
-            >
-              {copiedFile === currentKitFile.filename ? (
-                <Check className="w-3.5 h-3.5 text-emerald-500" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-              <span>
-                {copiedFile === currentKitFile.filename ? "Copiado" : "Copiar"}
-              </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() =>
-                downloadTextFile(currentKitFile.filename, currentKitFile.content)
-              }
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white cursor-pointer whitespace-nowrap"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>Baixar {currentKitFile.filename}</span>
-            </button>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732] rounded-lg overflow-x-auto">
-          {PYTHON_KIT_FILES.map((file) => {
-            const active = file.filename === currentKitFile.filename;
-            return (
+          {currentKitFile && (
+            <div className="flex items-center gap-2 shrink-0">
               <button
-                key={file.filename}
                 type="button"
-                onClick={() => setActiveFile(file.filename)}
-                className={`px-3 py-1.5 text-xs font-mono rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
-                  active
-                    ? "bg-white dark:bg-[#1E222C] text-neutral-950 dark:text-white shadow-xs"
-                    : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
-                }`}
+                onClick={() => void handleCopyCode()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-neutral-200 dark:border-[#2A303E] hover:border-[#5B7CFA] text-neutral-800 dark:text-[#E8EBEF] cursor-pointer whitespace-nowrap"
               >
-                {file.filename}
+                {copiedFile === currentKitFile.filename ? (
+                  <Check className="w-3.5 h-3.5 text-emerald-500" />
+                ) : (
+                  <Copy className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {copiedFile === currentKitFile.filename ? "Copiado" : "Copiar"}
+                </span>
               </button>
-            );
-          })}
+
+              <button
+                type="button"
+                onClick={() =>
+                  downloadBlobFile(currentKitFile.filename, currentKitFile.content)
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-[#5B7CFA] hover:bg-[#4A6BE8] text-white cursor-pointer whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Baixar {currentKitFile.filename}</span>
+              </button>
+            </div>
+          )}
         </div>
 
-        <p className="text-xs text-neutral-600 dark:text-[#949BA8]">
-          <strong className="text-neutral-900 dark:text-[#E8EBEF] font-medium">
-            {currentKitFile.title}:
-          </strong>{" "}
-          {currentKitFile.summary}
-        </p>
+        {kitFiles.length > 0 && currentKitFile ? (
+          <>
+            <div className="flex items-center gap-1 p-1 bg-neutral-100 dark:bg-[#101218] border border-neutral-200 dark:border-[#232732] rounded-lg overflow-x-auto">
+              {kitFiles.map((file) => {
+                const active = file.filename === currentKitFile.filename;
+                return (
+                  <button
+                    key={file.filename}
+                    type="button"
+                    onClick={() => setActiveFile(file.filename)}
+                    className={`px-3 py-1.5 text-xs font-mono rounded-md whitespace-nowrap shrink-0 cursor-pointer transition-colors ${
+                      active
+                        ? "bg-white dark:bg-[#1E222C] text-neutral-950 dark:text-white shadow-xs"
+                        : "text-neutral-600 hover:text-neutral-900 dark:text-[#949BA8] dark:hover:text-white"
+                    }`}
+                  >
+                    {file.filename}
+                  </button>
+                );
+              })}
+            </div>
 
-        <pre className="rounded-lg bg-neutral-950 text-[#D7DCE5] p-4 text-xs font-mono leading-relaxed overflow-auto max-h-[540px] border border-neutral-800">
-          <code>{currentKitFile.content}</code>
-        </pre>
+            <p className="text-xs text-neutral-600 dark:text-[#949BA8]">
+              <strong className="text-neutral-900 dark:text-[#E8EBEF] font-medium">
+                {currentKitFile.title}:
+              </strong>{" "}
+              {currentKitFile.summary}
+            </p>
+
+            <pre className="rounded-lg bg-neutral-950 text-[#D7DCE5] p-4 text-xs font-mono leading-relaxed overflow-auto max-h-[540px] border border-neutral-800">
+              <code>{currentKitFile.content}</code>
+            </pre>
+          </>
+        ) : (
+          <p className="text-xs text-neutral-500 dark:text-[#8E96A4] py-8">
+            Carregando arquivos do repositório…
+          </p>
+        )}
       </section>
     </div>
   );

@@ -1,7 +1,7 @@
 """Motores de geração do H3 Studio.
 
 DemoEngine  -> gera arquivos de teste (ffmpeg/PIL) sem GPU.
-H3Engine    -> executa MiniMax-H3 via diffusers (ModularPipeline) para vídeo e imagem.
+H3Engine    -> executa MiniMax-H3 / 10Eros-Max via diffusers (ModularPipeline).
 """
 import gc
 import math
@@ -29,6 +29,62 @@ def snap32(v) -> int:
 def pick_seed(seed) -> int:
     seed = int(seed) if seed not in (None, "", -1, "-1") else -1
     return seed if seed >= 0 else random.randint(0, 2**31 - 1)
+
+
+def pick_dtype():
+    import torch
+
+    want = os.environ.get("H3_DTYPE", "auto").lower()
+    if want == "bf16":
+        return torch.bfloat16
+    if want == "fp16":
+        return torch.float16
+    if torch.cuda.is_available():
+        major, _ = torch.cuda.get_device_capability(0)
+        return torch.bfloat16 if major >= 8 else torch.float16
+    return torch.float32
+
+
+def load_single_transformer_weights(transformer, file_path: str, dtype):
+    """Carrega checkpoint .safetensors único (incl. ComfyUI hybrid-int8/fp8) no transformer."""
+    import torch
+    from safetensors.torch import load_file
+
+    raw = load_file(file_path, device="cpu")
+    prefixes = ("model.diffusion_model.", "diffusion_model.", "transformer.")
+    normalized = {}
+    for k, v in raw.items():
+        nk = k
+        for p in prefixes:
+            if nk.startswith(p):
+                nk = nk[len(p) :]
+                break
+        normalized[nk] = v
+    raw.clear()
+
+    skip_suffixes = (".comfy_quant", ".input_scale", ".scale_input", ".weight_scale", ".scale_weight")
+    clean = {}
+    for k, v in normalized.items():
+        if k.endswith(skip_suffixes):
+            continue
+        if k.endswith(".weight"):
+            base = k[:-7]
+            scale = normalized.get(f"{base}.weight_scale")
+            if scale is None:
+                scale = normalized.get(f"{base}.scale_weight")
+            if scale is not None:
+                clean[k] = (v.to(torch.float32) * scale.to(torch.float32)).to(dtype)
+                continue
+        clean[k] = v.to(dtype) if v.is_floating_point() else v
+    normalized.clear()
+
+    missing, unexpected = transformer.load_state_dict(clean, strict=False, assign=True)
+    print(
+        f"[H3Engine] Checkpoint único carregado: {Path(file_path).name} "
+        f"(faltando={len(missing)}, extras={len(unexpected)})"
+    )
+    clean.clear()
+    gc.collect()
 
 
 class DemoEngine:
@@ -101,12 +157,22 @@ class DemoEngine:
 
 class H3Engine:
     name = "h3"
-    description = "MiniMax-H3 via diffusers (ModularPipeline)."
 
     def __init__(self):
-        self.repo = os.environ.get("H3_REPO", "MiniMaxAI/MiniMax-H3")
-        self.image_repo = os.environ.get("H3_IMAGE_REPO", "")
+        self.base_repo = os.environ.get("H3_REPO", "MiniMaxAI/MiniMax-H3")
+        self.transformer_file = os.environ.get("H3_TRANSFORMER_FILE", "").strip()
+        self.image_repo = os.environ.get("H3_IMAGE_REPO", "").strip()
         self.offload = os.environ.get("H3_OFFLOAD", "group")
+        default_steps_env = os.environ.get("H3_DEFAULT_STEPS", "").strip()
+        self.default_steps = int(default_steps_env) if default_steps_env else (8 if self.transformer_file else None)
+        default_guid_env = os.environ.get("H3_GUIDANCE", "").strip()
+        self.default_guidance = float(default_guid_env) if default_guid_env else (1.0 if self.transformer_file else None)
+        self.repo = Path(self.transformer_file).name if self.transformer_file else self.base_repo
+        self.description = (
+            f"10Eros-Max 8stepTurbo ({self.repo})"
+            if self.transformer_file
+            else f"MiniMax-H3 ({self.base_repo}) via diffusers."
+        )
         self.pipe = None
         self.manager = None
         self.loaded = None
@@ -131,21 +197,41 @@ class H3Engine:
         import torch
         from diffusers import ComponentsManager, ModularPipeline
 
+        dtype = pick_dtype()
         kw = {}
         if self.offload == "auto":
             self.manager = ComponentsManager()
             kw["components_manager"] = self.manager
 
         if workflow == "image":
-            target_repo = self.image_repo or self.repo
+            target_repo = self.image_repo or self.base_repo
             pipe = ModularPipeline.from_pretrained(target_repo, **kw)
-            pipe.load_components(dtype=torch.bfloat16)
+            pipe.load_components(dtype=dtype)
         elif workflow == "ref2va":
-            pipe = ModularPipeline.from_pretrained(self.repo, workflow="ref2va", **kw)
-            pipe.load_components(dtype=torch.bfloat16)
+            pipe = ModularPipeline.from_pretrained(self.base_repo, workflow="ref2va", **kw)
+            pipe.load_components(dtype=dtype)
         else:
-            pipe = ModularPipeline.from_pretrained(self.repo, **kw)
-            pipe.load_components(workflow=workflow, dtype=torch.bfloat16)
+            pipe = ModularPipeline.from_pretrained(self.base_repo, **kw)
+            if self.transformer_file and os.path.isfile(self.transformer_file):
+                progress(0.02, "carregando componentes base e 10Eros-Max int8…")
+                comp_names = getattr(pipe, "component_names", None)
+                if comp_names:
+                    support_names = [n for n in comp_names if n not in ("transformer", "transformer_ref")]
+                    pipe.load_components(names=support_names, workflow=workflow, dtype=dtype)
+                else:
+                    pipe.load_components(workflow=workflow, dtype=dtype)
+
+                from diffusers import MiniMaxH3Transformer3DModel
+
+                cfg = MiniMaxH3Transformer3DModel.load_config(self.base_repo, subfolder="transformer")
+                tr = MiniMaxH3Transformer3DModel.from_config(cfg).to(dtype)
+                load_single_transformer_weights(tr, self.transformer_file, dtype)
+                if hasattr(pipe, "update_components"):
+                    pipe.update_components(transformer=tr)
+                else:
+                    pipe.transformer = tr
+            else:
+                pipe.load_components(workflow=workflow, dtype=dtype)
 
         if self.offload == "auto":
             self.manager.enable_auto_cpu_offload(device="cuda", memory_reserve_margin="12GB")
@@ -166,6 +252,8 @@ class H3Engine:
                 pipe.text_encoder.requires_grad_(False)
                 apply_group_offloading(pipe.text_encoder.model, offload_type="leaf_level", **dev)
             if hasattr(pipe, "vae"):
+                if hasattr(pipe.vae, "enable_tiling"):
+                    pipe.vae.enable_tiling()
                 pipe.vae.to("cuda")
             if hasattr(pipe, "audio_vae"):
                 pipe.audio_vae.to("cuda")
@@ -198,6 +286,8 @@ class H3Engine:
             )
             if p.get("steps"):
                 kwargs["num_inference_steps"] = int(p["steps"])
+            elif self.default_steps:
+                kwargs["num_inference_steps"] = self.default_steps
             progress(0.1, "gerando imagem…")
             result = self.pipe(**kwargs)
             img = result.images[0] if hasattr(result, "images") else result["images"][0]
@@ -223,6 +313,22 @@ class H3Engine:
             kwargs["width"], kwargs["height"] = w, h
         if p.get("steps"):
             kwargs["num_inference_steps"] = int(p["steps"])
+        elif self.default_steps:
+            kwargs["num_inference_steps"] = self.default_steps
+
+        if p.get("guidance") is not None:
+            kwargs["guidance_scale"] = float(p["guidance"])
+        elif self.default_guidance is not None:
+            kwargs["guidance_scale"] = self.default_guidance
+
+        lora_loaded = False
+        if p.get("lora") and hasattr(self.pipe, "load_lora_weights"):
+            progress(0.04, "aplicando LoRA…")
+            lora_scale = float(p.get("lora_scale") or 1.0)
+            self.pipe.load_lora_weights(p["lora"])
+            if hasattr(self.pipe, "fuse_lora"):
+                self.pipe.fuse_lora(lora_scale=lora_scale)
+            lora_loaded = True
 
         files = job["files"]
         if mode == "fl2va":
@@ -252,7 +358,17 @@ class H3Engine:
             kwargs["references"] = refs
 
         progress(0.05, "gerando… (o H3 não informa progresso por passo)")
-        results = self.pipe(**kwargs)
+        try:
+            results = self.pipe(**kwargs)
+        finally:
+            if lora_loaded:
+                try:
+                    if hasattr(self.pipe, "unfuse_lora"):
+                        self.pipe.unfuse_lora()
+                    if hasattr(self.pipe, "unload_lora_weights"):
+                        self.pipe.unload_lora_weights()
+                except Exception:
+                    pass
 
         progress(0.97, "salvando mp4…")
         from diffusers.utils.export_utils import encode_video

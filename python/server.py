@@ -244,6 +244,23 @@ class Handler(BaseHTTPRequestHandler):
                 "busy": any(j["status"] in ("queued", "running") for j in JOBS.values()),
                 "bridgeMode": "direct",
             })
+        if path == "/api/python-kit":
+            spec = [
+                ("server.py", ROOT / "server.py", "Servidor Local / Ponte H3", "Servidor HTTP puro com fila, histórico, CORS e autenticação."),
+                ("engine.py", ROOT / "engine.py", "Motor MiniMax-H3 (Diffusers)", "Motor com suporte a t2va, fl2va, ref2va e MiniMax-H3-Image."),
+                ("requirements.txt", ROOT / "requirements.txt", "Dependências Python", "Bibliotecas necessárias na máquina com GPU."),
+                ("README.md", REPO_ROOT / "README.md", "Guia do Repositório", "Instruções para GitHub e Kaggle."),
+            ]
+            items = []
+            for fname, fpath, title, summary in spec:
+                content = fpath.read_text("utf-8") if fpath.is_file() else ""
+                items.append({"filename": fname, "title": title, "summary": summary, "content": content})
+            return self._json(items)
+        if path == "/api/notebook/download":
+            nb = REPO_ROOT / "notebooks" / "H3_Studio_Kaggle_Colab.ipynb"
+            if not nb.is_file():
+                return self._json({"error": "notebook não encontrado"}, 404)
+            return self._file(nb)
         if path == "/api/history":
             return self._json(HIST)
         m = re.match(r"/api/jobs/([a-f0-9]+)$", path)
@@ -303,6 +320,9 @@ class Handler(BaseHTTPRequestHandler):
                 "height": data.get("height"),
                 "seed": data.get("seed"),
                 "steps": data.get("steps"),
+                "guidance": data.get("guidance"),
+                "lora": (data.get("lora") or "").strip() or None,
+                "lora_scale": data.get("lora_scale"),
                 "uploads": [Path(v).name for k, v in files.items() if isinstance(v, str)]
                 + [r["name"] for r in refs],
             }

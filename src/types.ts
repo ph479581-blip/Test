@@ -25,6 +25,9 @@ export interface JobParams {
   seed?: number | null;
   seed_used?: number | null;
   steps?: number | null;
+  guidance?: number | null;
+  lora?: string | null;
+  lora_scale?: number | null;
   uploads?: string[];
 }
 

@@ -82,6 +82,9 @@ export function StudioView({
   const [customHeight, setCustomHeight] = useState("512");
   const [seed, setSeed] = useState("-1");
   const [steps, setSteps] = useState("");
+  const [guidance, setGuidance] = useState("");
+  const [lora, setLora] = useState("");
+  const [loraScale, setLoraScale] = useState("1.0");
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [firstFrame, setFirstFrame] = useState<UploadedFile | null>(null);
@@ -279,6 +282,9 @@ export function StudioView({
       height,
       seed: seed.trim() === "" ? -1 : Number(seed),
       steps: steps.trim() === "" ? null : Number(steps),
+      guidance: guidance.trim() === "" ? null : Number(guidance),
+      lora: lora.trim() === "" ? null : lora.trim(),
+      lora_scale: lora.trim() === "" ? null : Number(loraScale || 1),
     };
 
     if (mode === "fl2va") {
@@ -326,6 +332,14 @@ export function StudioView({
     if (entry.params.seconds) {
       setSeconds(entry.params.seconds);
     }
+    setSteps(entry.params.steps ? String(entry.params.steps) : "");
+    setGuidance(
+      typeof entry.params.guidance === "number" ? String(entry.params.guidance) : ""
+    );
+    setLora(entry.params.lora || "");
+    setLoraScale(
+      typeof entry.params.lora_scale === "number" ? String(entry.params.lora_scale) : "1.0"
+    );
     handleModeChange(entry.params.mode);
     if (entry.params.width && entry.params.height) {
       const matched = RESOLUTION_PRESETS.find(
@@ -818,51 +832,110 @@ export function StudioView({
           </button>
 
           {showAdvanced && (
-            <div className="grid grid-cols-2 gap-3 mt-3">
-              <div>
-                <label
-                  htmlFor="h3-seed"
-                  className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
-                >
-                  Seed (-1 = aleatória)
-                </label>
-                <div className="flex gap-1.5">
+            <div className="flex flex-col gap-3 mt-3">
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label
+                    htmlFor="h3-seed"
+                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                  >
+                    Seed (-1 = aleatória)
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      id="h3-seed"
+                      type="number"
+                      value={seed}
+                      onChange={(e) => setSeed(e.target.value)}
+                      className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Sortear seed"
+                      onClick={() =>
+                        setSeed(String(Math.floor(Math.random() * 2147483647)))
+                      }
+                      className="px-2.5 rounded-lg border border-neutral-200 dark:border-[#262B37] bg-neutral-50 dark:bg-[#101218] text-neutral-600 dark:text-[#949BA8] hover:text-neutral-900 dark:hover:text-white cursor-pointer shrink-0"
+                    >
+                      <Dices className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="h3-steps"
+                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                  >
+                    Passos (vazio = padrão)
+                  </label>
                   <input
-                    id="h3-seed"
+                    id="h3-steps"
                     type="number"
-                    value={seed}
-                    onChange={(e) => setSeed(e.target.value)}
+                    min={1}
+                    placeholder={
+                      status.repo?.includes("8step") ? "8 (Turbo)" : "Padrão"
+                    }
+                    value={steps}
+                    onChange={(e) => setSteps(e.target.value)}
                     className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
                   />
-                  <button
-                    type="button"
-                    aria-label="Sortear seed"
-                    onClick={() =>
-                      setSeed(String(Math.floor(Math.random() * 2147483647)))
-                    }
-                    className="px-2.5 rounded-lg border border-neutral-200 dark:border-[#262B37] bg-neutral-50 dark:bg-[#101218] text-neutral-600 dark:text-[#949BA8] hover:text-neutral-900 dark:hover:text-white cursor-pointer shrink-0"
-                  >
-                    <Dices className="w-4 h-4" />
-                  </button>
                 </div>
               </div>
 
-              <div>
-                <label
-                  htmlFor="h3-steps"
-                  className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
-                >
-                  Passos (vazio = padrão)
-                </label>
-                <input
-                  id="h3-steps"
-                  type="number"
-                  min={1}
-                  placeholder="Padrão"
-                  value={steps}
-                  onChange={(e) => setSteps(e.target.value)}
-                  className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
-                />
+              <div className="grid grid-cols-[100px_1fr_76px] gap-2.5 items-end">
+                <div>
+                  <label
+                    htmlFor="h3-guidance"
+                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                  >
+                    Guidance
+                  </label>
+                  <input
+                    id="h3-guidance"
+                    type="number"
+                    step="0.1"
+                    min={0}
+                    placeholder={status.repo?.includes("8step") ? "1.0" : "Auto"}
+                    value={guidance}
+                    onChange={(e) => setGuidance(e.target.value)}
+                    className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="h3-lora"
+                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                  >
+                    LoRA opcional (caminho .safetensors ou repo)
+                  </label>
+                  <input
+                    id="h3-lora"
+                    type="text"
+                    placeholder="vazio = sem LoRA"
+                    value={lora}
+                    onChange={(e) => setLora(e.target.value)}
+                    className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm text-neutral-900 dark:text-[#E8EBEF]"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="h3-lora-scale"
+                    className="block text-xs text-neutral-500 dark:text-[#949BA8] mb-1.5"
+                  >
+                    Força
+                  </label>
+                  <input
+                    id="h3-lora-scale"
+                    type="number"
+                    step="0.05"
+                    min={0}
+                    max={2}
+                    value={loraScale}
+                    onChange={(e) => setLoraScale(e.target.value)}
+                    className="w-full rounded-lg bg-neutral-50 dark:bg-[#101218] border border-neutral-200 dark:border-[#262B37] px-2.5 py-2 text-sm font-mono tabular-nums text-neutral-900 dark:text-[#E8EBEF]"
+                  />
+                </div>
               </div>
             </div>
           )}

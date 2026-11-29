@@ -4,7 +4,50 @@ import fs from "node:fs";
 import path from "node:path";
 import { Readable } from "node:stream";
 import express, { type Request, type Response } from "express";
-import { PYTHON_KIT_FILES } from "./src/data/pythonKit.ts";
+
+const KIT_SPEC = [
+  {
+    filename: "server.py",
+    relPath: path.join("python", "server.py"),
+    title: "Servidor Local / Ponte H3",
+    summary:
+      "Servidor HTTP puro (sem FastAPI) que serve a interface compilada e a API do MiniMax-H3 com fila, histórico, CORS e autenticação por token.",
+  },
+  {
+    filename: "engine.py",
+    relPath: path.join("python", "engine.py"),
+    title: "Motor MiniMax-H3 (Diffusers)",
+    summary:
+      "Motor com suporte a t2va, fl2va, ref2va e gancho configurável para MiniMax-H3-Image, com offload por blocos para GPUs menores.",
+  },
+  {
+    filename: "requirements.txt",
+    relPath: path.join("python", "requirements.txt"),
+    title: "Dependências Python",
+    summary: "Bibliotecas necessárias na máquina com GPU para executar o MiniMax-H3 real.",
+  },
+  {
+    filename: "README.md",
+    relPath: "README.md",
+    title: "Guia do Repositório",
+    summary: "Instruções para subir no GitHub e rodar no Kaggle com GPU ou localmente.",
+  },
+];
+
+function readPythonKitFiles() {
+  return KIT_SPEC.map((item) => {
+    const fullPath = path.resolve(process.cwd(), item.relPath);
+    const content = fs.existsSync(fullPath)
+      ? fs.readFileSync(fullPath, "utf-8")
+      : `# Arquivo não encontrado: ${item.relPath}`;
+    return {
+      filename: item.filename,
+      title: item.title,
+      summary: item.summary,
+      content,
+    };
+  });
+}
 
 const PORT = 3000;
 const FPS = 24;
@@ -29,6 +72,9 @@ interface JobParams {
   seed: number | null;
   seed_used: number | null;
   steps: number | null;
+  guidance: number | null;
+  lora: string | null;
+  lora_scale: number | null;
   uploads: string[];
 }
 
@@ -478,11 +524,11 @@ async function createServer() {
 
   // Python kit inspection & downloads
   app.get("/api/python-kit", (_req: Request, res: Response) => {
-    res.json(PYTHON_KIT_FILES);
+    res.json(readPythonKitFiles());
   });
 
   app.get("/api/python-kit/download/:filename", (req: Request, res: Response) => {
-    const item = PYTHON_KIT_FILES.find((f) => f.filename === req.params.filename);
+    const item = readPythonKitFiles().find((f) => f.filename === req.params.filename);
     if (!item) {
       res.status(404).json({ error: "Arquivo não encontrado." });
       return;
@@ -498,7 +544,11 @@ async function createServer() {
       res.status(404).json({ error: "Notebook não encontrado." });
       return;
     }
-    res.download(nbPath, "H3_Studio_Kaggle_Colab.ipynb");
+    const raw = fs.readFileSync(nbPath, "utf-8");
+    res.setHeader("Content-Disposition", 'attachment; filename="H3_Studio_Kaggle_Colab.ipynb"');
+    res.setHeader("Content-Type", "application/x-ipynb+json; charset=utf-8");
+    res.setHeader("Cache-Control", "no-store");
+    res.send(raw);
   });
 
   // Status endpoint (local or remote proxy)
@@ -668,6 +718,9 @@ async function createServer() {
         height?: number | null;
         seed?: number | null;
         steps?: number | null;
+        guidance?: number | null;
+        lora?: string | null;
+        lora_scale?: number | null;
         image?: { name?: string; data: string };
         last_image?: { name?: string; data: string };
         refs?: Array<{ name?: string; type?: string; data: string }>;
@@ -738,6 +791,9 @@ async function createServer() {
           seed: body.seed ?? -1,
           seed_used: null,
           steps: body.steps ?? null,
+          guidance: body.guidance ?? null,
+          lora: body.lora?.trim() || null,
+          lora_scale: body.lora_scale ?? null,
           uploads: uploadNames,
         },
         files,
