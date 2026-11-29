@@ -1009,6 +1009,53 @@ def _prepare_local_modular_repo(base_repo: str) -> str:
     return abs_p
 
 
+def _save_mp4_ffmpeg(video_frames, audio_tensor, sample_rate, output_path: Path, fps: int = FPS):
+    """Fallback sem PyAV: exporta quadros + áudio estéreo para MP4 via ffmpeg."""
+    import tempfile
+    import wave
+    import numpy as np
+
+    if isinstance(video_frames, list):
+        arr = np.stack([np.asarray(f.convert("RGB") if hasattr(f, "convert") else f) for f in video_frames], axis=0)
+    else:
+        t = video_frames
+        if hasattr(t, "detach"):
+            t = t.detach().cpu().numpy()
+        arr = np.asarray(t)
+    if arr.dtype != np.uint8:
+        if np.issubdtype(arr.dtype, np.floating) and arr.max() <= 1.5:
+            arr = np.clip(arr * 255.0, 0, 255).round().astype(np.uint8)
+        else:
+            arr = np.clip(arr, 0, 255).astype(np.uint8)
+
+    _, h, w, _ = arr.shape
+    with tempfile.TemporaryDirectory() as tmp:
+        cmd = [
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-f", "rawvideo", "-vcodec", "rawvideo",
+            "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "-",
+        ]
+        if audio_tensor is not None and sample_rate:
+            a = audio_tensor.detach().cpu().numpy() if hasattr(audio_tensor, "detach") else np.asarray(audio_tensor)
+            if a.ndim == 1:
+                a = a[None, :]
+            a = np.clip(a, -1.0, 1.0)
+            pcm = (a.T * 32767.0).round().astype("<i2")
+            wav_path = Path(tmp) / "audio.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setnchannels(int(pcm.shape[1]))
+                wf.setsampwidth(2)
+                wf.setframerate(int(sample_rate))
+                wf.writeframes(pcm.tobytes())
+            cmd += ["-i", str(wav_path), "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(output_path)]
+        else:
+            cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", str(output_path)]
+
+        proc = subprocess.run(cmd, input=arr.tobytes(), capture_output=True)
+        if proc.returncode != 0:
+            raise RuntimeError("ffmpeg falhou ao salvar MP4: " + proc.stderr.decode("utf-8", errors="ignore")[-400:])
+
+
 class DemoEngine:
     name = "demo"
     description = "Modo demo (sem GPU): gera arquivos de teste para validar o fluxo."
@@ -1192,12 +1239,24 @@ class H3Engine:
                 state.set(name, default, ktype)
         return state
 
+    def _run_stage_blocks(self, pipe, state, prefixes: tuple[str, ...]):
+        import torch
+
+        ran = False
+        with torch.no_grad():
+            for bname, block in pipe.blocks.sub_blocks.items():
+                if bname in prefixes or any(bname.startswith(f"{p}.") for p in prefixes):
+                    pipe, state = block(pipe, state)
+                    ran = True
+        return pipe, state, ran
+
     def _run_low_ram(self, workflow, kwargs, lora_spec, progress):
         """Executa MiniMax-H3 por estágios (TextEncoder -> VaeEncode -> Transformer -> VaeDecode) para caber em 29 GB RAM."""
         import torch
         from diffusers import ModularPipeline
 
         dtype = pick_dtype()
+        exec_dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
         self._unload()
 
         pipe = ModularPipeline.from_pretrained(self.base_repo, workflow=workflow)
@@ -1217,16 +1276,13 @@ class H3Engine:
             apply_group_offloading(
                 pipe.text_encoder.model,
                 offload_type="leaf_level",
-                onload_device=torch.device("cuda:0"),
+                onload_device=exec_dev,
                 offload_device=torch.device("cpu"),
                 use_stream=True,
             )
 
         progress(0.08, "codificando prompt…")
-        with torch.no_grad():
-            if "before_encode" in pipe.blocks.sub_blocks:
-                pipe, state = pipe.blocks.sub_blocks["before_encode"](pipe, state)
-            pipe, state = pipe.blocks.sub_blocks["text_encoder"](pipe, state)
+        pipe, state, _ = self._run_stage_blocks(pipe, state, ("before_encode", "text_encoder"))
         for k in ("prompt_embeds", "text_token_tags"):
             if k in state.values and isinstance(state.values[k], torch.Tensor):
                 state.values[k] = state.values[k].detach().cpu()
@@ -1235,7 +1291,11 @@ class H3Engine:
         self._free_gpu()
 
         # 2. Codifica keyframes / referências no VAE (somente fl2va / ref2va)
-        if workflow != "t2va" and "vae_encoder" in pipe.blocks.sub_blocks:
+        has_vae_encoder = any(
+            bname == "vae_encoder" or bname.startswith("vae_encoder.")
+            for bname in pipe.blocks.sub_blocks
+        )
+        if workflow != "t2va" and has_vae_encoder:
             print("[H3Engine] Estágio 2/4: VAE Encoder", flush=True)
             progress(0.14, "codificando quadros/referências no VAE…")
             self._load_vaes(pipe, workflow, dtype)
@@ -1243,11 +1303,10 @@ class H3Engine:
                 if hasattr(pipe.vae, "enable_tiling"):
                     pipe.vae.enable_tiling()
                 if torch.cuda.is_available():
-                    pipe.vae.to("cuda:0")
+                    pipe.vae.to(exec_dev)
             if hasattr(pipe, "audio_vae") and pipe.audio_vae is not None and torch.cuda.is_available():
-                pipe.audio_vae.to("cuda:0")
-            with torch.no_grad():
-                pipe, state = pipe.blocks.sub_blocks["vae_encoder"](pipe, state)
+                pipe.audio_vae.to(exec_dev)
+            pipe, state, _ = self._run_stage_blocks(pipe, state, ("vae_encoder",))
             for k in ("condition_latents", "audio_condition_latents"):
                 v = state.values.get(k)
                 if isinstance(v, list):
@@ -1288,10 +1347,16 @@ class H3Engine:
                 pipe.fuse_lora(lora_scale=lora_spec[1])
             lora_loaded = True
 
+        # Restaura tensores condicionais para exec_dev antes do denoise
+        for k in ("prompt_embeds", "text_token_tags", "condition_latents", "audio_condition_latents"):
+            if k in state.values and state.values[k] is not None:
+                state.values[k] = _to_device(state.values[k], exec_dev)
+
         progress(0.25, "gerando vídeo + áudio…")
         try:
-            with torch.no_grad():
-                pipe, state = pipe.blocks.sub_blocks["denoise"](pipe, state)
+            pipe, state, ran_denoise = self._run_stage_blocks(pipe, state, ("denoise",))
+            if not ran_denoise:
+                raise RuntimeError(f"Bloco 'denoise' não encontrado em {list(pipe.blocks.sub_blocks.keys())}")
         finally:
             if lora_loaded:
                 try:
@@ -1317,12 +1382,18 @@ class H3Engine:
             if hasattr(pipe.vae, "enable_tiling"):
                 pipe.vae.enable_tiling()
             if torch.cuda.is_available():
-                pipe.vae.to("cuda:0")
+                pipe.vae.to(exec_dev)
         if hasattr(pipe, "audio_vae") and pipe.audio_vae is not None and torch.cuda.is_available():
-            pipe.audio_vae.to("cuda:0")
+            pipe.audio_vae.to(exec_dev)
 
-        with torch.no_grad():
-            pipe, state = pipe.blocks.sub_blocks["decode"](pipe, state)
+        for k in ("latents", "audio_latents"):
+            if k in state.values and isinstance(state.values[k], torch.Tensor):
+                state.values[k] = state.values[k].to(exec_dev)
+
+        pipe, state, ran_decode = self._run_stage_blocks(pipe, state, ("decode",))
+        if not ran_decode:
+            raise RuntimeError(f"Bloco 'decode' não encontrado em {list(pipe.blocks.sub_blocks.keys())}")
+
         res = {
             "videos": state.values.get("videos"),
             "audio": state.values.get("audio"),
@@ -1532,17 +1603,26 @@ class H3Engine:
                         pass
 
         progress(0.97, "salvando mp4…")
-        from diffusers.utils.export_utils import encode_video
-
         out_dir.mkdir(parents=True, exist_ok=True)
         name = f"{job['id']}.mp4"
-        encode_video(
-            results["videos"][0],
-            fps=FPS,
-            output_path=str(out_dir / name),
-            audio=results["audio"][0],
-            audio_sample_rate=results["sampling_rate"],
-        )
+        video_frames = results["videos"][0]
+        audio_tensor = results["audio"][0] if results.get("audio") is not None else None
+        if audio_tensor is not None and hasattr(audio_tensor, "detach"):
+            audio_tensor = audio_tensor.detach().cpu()
+        sr = results.get("sampling_rate")
+        try:
+            from diffusers.utils.export_utils import encode_video
+
+            encode_video(
+                video_frames,
+                fps=FPS,
+                output_path=str(out_dir / name),
+                audio=audio_tensor,
+                audio_sample_rate=sr,
+            )
+        except Exception as enc_err:
+            print(f"[H3Engine] Fallback ffmpeg para exportar MP4 ({enc_err})", flush=True)
+            _save_mp4_ffmpeg(video_frames, audio_tensor, sr, out_dir / name, FPS)
         return {"file": name, "kind": "video"}
 
 
