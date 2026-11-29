@@ -184,7 +184,7 @@ def _patch_curve_adaln(transformer, table_tensor):
         shift, scale = norm_out.linear(t).chunk(2, dim=-1)
         idx = timestep_indices.to(w.device)
         hs = hidden_states.to(w.device)
-        hs = norm_out.norm(hs)
+        hs = norm_out.norm(hs.to(norm_out.norm.weight.dtype))
         s_row = shift.index_select(0, idx).to(hs.dtype)
         sc_row = scale.index_select(0, idx).to(hs.dtype)
         return hs * (1.0 + sc_row) + s_row
@@ -337,24 +337,25 @@ def _install_multi_gpu_hooks(transformer, cpu_stream_device):
         return torch.device("cpu")
 
     def _attach_gpu_move_hook(mod, target_dev):
-        def _pre(m, args):
-            return _to_device(args, target_dev)
+        def _pre(m, args, kwargs):
+            return _to_device(args, target_dev), _to_device(kwargs, target_dev)
 
-        mod.register_forward_pre_hook(_pre)
+        mod.register_forward_pre_hook(_pre, with_kwargs=True)
 
     def _attach_cpu_stream_hooks(mod, run_dev):
-        def _pre(m, args):
+        def _pre(m, args, kwargs):
             m.to(run_dev)
-            return _to_device(args, run_dev)
+            return _to_device(args, run_dev), _to_device(kwargs, run_dev)
 
         def _post(m, args, out):
             m.to("cpu")
             return out
 
-        mod.register_forward_pre_hook(_pre)
+        mod.register_forward_pre_hook(_pre, with_kwargs=True)
         mod.register_forward_hook(_post)
 
     targets = [
+        transformer.rope,
         transformer.proj_in,
         transformer.audio_proj_in,
         transformer.context_embedder,
@@ -381,24 +382,26 @@ def _strip_prefix(k: str) -> str:
 
 
 def _map_comfy_key(sk: str) -> str:
-    if sk.startswith("token_refiner.blocks."):
-        sk = sk.replace("token_refiner.blocks.", "token_refiner.refiner_blocks.", 1)
-    elif sk.startswith("blocks."):
-        sk = sk.replace("blocks.", "transformer_blocks.", 1)
-    sk = sk.replace("time_embedder.proj_in.", "time_embedder.linear_1.")
-    sk = sk.replace("time_embedder.proj_out.", "time_embedder.linear_2.")
-    sk = sk.replace("video_patch_proj.", "proj_in.")
-    sk = sk.replace("audio_patch_proj.", "audio_proj_in.")
-    sk = sk.replace("condition_proj.", "context_embedder.")
-    sk = sk.replace("final_layer.norm.", "norm_out.norm.")
-    sk = sk.replace("final_layer.adaln_proj.linear.", "norm_out.linear.")
-    sk = sk.replace("final_layer.video_out.", "proj_out.")
-    sk = sk.replace("final_layer.audio_out.", "audio_proj_out.")
-    sk = sk.replace(".attn.q_norm.", ".attn.norm_q.")
-    sk = sk.replace(".attn.k_norm.", ".attn.norm_k.")
-    sk = sk.replace(".attn.out_proj.", ".attn.to_out.0.")
-    sk = sk.replace(".mlp.fc2.", ".ff.net.2.")
-    return sk
+    had_dot = sk.endswith(".")
+    s = sk if had_dot else (sk + ".")
+    if s.startswith("token_refiner.blocks."):
+        s = s.replace("token_refiner.blocks.", "token_refiner.refiner_blocks.", 1)
+    elif s.startswith("blocks."):
+        s = s.replace("blocks.", "transformer_blocks.", 1)
+    s = s.replace("time_embedder.proj_in.", "time_embedder.linear_1.")
+    s = s.replace("time_embedder.proj_out.", "time_embedder.linear_2.")
+    s = s.replace("video_patch_proj.", "proj_in.")
+    s = s.replace("audio_patch_proj.", "audio_proj_in.")
+    s = s.replace("condition_proj.", "context_embedder.")
+    s = s.replace("final_layer.norm.", "norm_out.norm.")
+    s = s.replace("final_layer.adaln_proj.linear.", "norm_out.linear.")
+    s = s.replace("final_layer.video_out.", "proj_out.")
+    s = s.replace("final_layer.audio_out.", "audio_proj_out.")
+    s = s.replace(".attn.q_norm.", ".attn.norm_q.")
+    s = s.replace(".attn.k_norm.", ".attn.norm_k.")
+    s = s.replace(".attn.out_proj.", ".attn.to_out.0.")
+    s = s.replace(".mlp.fc2.", ".ff.net.2.")
+    return s if had_dot else s[:-1]
 
 
 def _set_submodule_attr(root, path: str, new_mod):
@@ -406,7 +409,11 @@ def _set_submodule_attr(root, path: str, new_mod):
     parent = root
     for p in parts[:-1]:
         parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
-    setattr(parent, parts[-1], new_mod)
+    last = parts[-1]
+    if last.isdigit():
+        parent[int(last)] = new_mod
+    else:
+        setattr(parent, last, new_mod)
 
 
 def _get_submodule(root, path: str):
@@ -445,7 +452,7 @@ def _plan_block_devices(num_blocks: int, block_sizes: list[int]) -> list:
     return assign
 
 
-def load_single_transformer_model(base_repo: str, file_path: str, dtype, use_hooks: bool = True):
+def load_single_transformer_model(base_repo: str, file_path: str, dtype, use_hooks: bool = True, subfolder: str = "transformer"):
     """Carrega checkpoint .safetensors único (incl. 10Eros hybrid-int8 ConvRot + AdaLN curve) em streaming."""
     import torch
     from diffusers import MiniMaxH3Transformer3DModel
@@ -462,7 +469,8 @@ def load_single_transformer_model(base_repo: str, file_path: str, dtype, use_hoo
         has_curve = "adaln_t_table" in key_set
         adaln_table = f.get_tensor(key_set["adaln_t_table"]) if has_curve else None
 
-        cfg = MiniMaxH3Transformer3DModel.load_config(base_repo, subfolder="transformer")
+        sub_dir = subfolder if (not Path(base_repo).is_dir() or (Path(base_repo) / subfolder).is_dir()) else "transformer"
+        cfg = MiniMaxH3Transformer3DModel.load_config(base_repo, subfolder=sub_dir)
         if has_curve:
             cfg["time_embed_dim"] = int(adaln_table.shape[1])
 
@@ -653,7 +661,11 @@ def load_single_video_vae_model(base_repo: str, file_path: str, dtype):
                 continue
             t = f.get_tensor(sk)
             if t.is_floating_point():
-                t = t.to(torch.float32 if sk.startswith("decoder.x_embedder.") else dtype)
+                keep_fp32 = (
+                    sk.startswith(("encoder.", "quant_conv.", "decoder.x_embedder.", "decoder.norm_out."))
+                    or any(part in sk for part in (".norm1.", ".norm2.", ".scale1", ".scale2"))
+                )
+                t = t.to(torch.float32 if keep_fp32 else dtype)
             if ".attn.to_qkv." in sk:
                 reordered = _reorder_interleaved_qkv(t, num_heads, head_dim)
                 q, k, v = reordered.chunk(3, dim=0)
@@ -1253,7 +1265,13 @@ class H3Engine:
                     f"O checkpoint {self.repo} suporta 'Texto -> Vídeo (t2va)' e 'Primeiro/Último Quadro (fl2va)'. "
                     "Para 'ref2va', selecione o modelo minimax_h3_ref2va_pruned_int8."
                 )
-            tr = load_single_transformer_model(self.base_repo, self.transformer_file, dtype, use_hooks=True)
+            tr = load_single_transformer_model(
+                self.base_repo,
+                self.transformer_file,
+                dtype,
+                use_hooks=True,
+                subfolder="transformer_ref" if workflow == "ref2va" else "transformer",
+            )
             if workflow == "ref2va":
                 pipe.update_components(transformer_ref=tr)
             else:
@@ -1367,6 +1385,7 @@ class H3Engine:
                         self.transformer_file,
                         dtype,
                         use_hooks=(self.offload == "none"),
+                        subfolder="transformer_ref" if workflow == "ref2va" else "transformer",
                     )
                     if workflow == "ref2va":
                         pipe.update_components(transformer_ref=tr)
