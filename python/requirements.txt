@@ -7,6 +7,7 @@ accelerate
 sentencepiece
 safetensors
 torchao
+bitsandbytes
 Pillow
 huggingface_hub
 # ffmpeg e aria2 precisam estar instalados no sistema operacional.
